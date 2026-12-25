@@ -53,8 +53,9 @@ function draw(tag, props = {}, ...inside) {
 
 const none = '–';
 const plural = (n, one) => `${n.toLocaleString()} ${one}${n === 1 ? '' : 's'}`;
-const gb = (bytes) => bytes === null || bytes === undefined ? none
-  : bytes < 1e8 ? `${(bytes / 1e6).toFixed(0)} MB` : `${(bytes / 1e9).toFixed(1)} GB`;
+const MIB = 2 ** 20;
+const size = (bytes) => bytes === null || bytes === undefined ? none
+  : bytes < 100 * MIB ? `${(bytes / MIB).toFixed(0)} MiB` : `${(bytes / (1024 * MIB)).toFixed(1)} GiB`;
 const seconds = (ms) => ms === null || ms === undefined ? none : ms < 100 ? `${Math.round(ms)} ms`
   : ms < 9950 ? `${(ms / 1000).toFixed(2)} s` : `${(ms / 1000).toFixed(1)} s`;
 const times = (x) => x === null ? none : `${x.toFixed(2)}×`;
@@ -334,7 +335,7 @@ function model(e) {
     make('td', {}, state(...doing(e)), on ? make('span', { className: 'quiet' }, ` for ${span((now - Date.parse(s.ready_since)) / 1000)}`) : null,
       more(wrong), s.broke ? more(`Started again after breaking ${plural(s.broke, 'time')}`) : null, m.said[1]),
     make('td', {}, place),
-    make('td', { className: 'n' }, on ? gb(e.memory) : none, on && e.gpu_memory ? more(`${gb(e.gpu_memory)} on the GPU`) : null),
+    make('td', { className: 'n' }, on ? size(e.memory) : none, on && e.gpu_memory ? more(`${size(e.gpu_memory)} on the GPU`) : null),
     make('td', { className: 'n' }, s.voices === null ? none : String(s.voices)),
     make('td', { className: 'n' }, String(e.slots)),
     make('td', { className: 'n' }, String(s.waiting)),
@@ -697,16 +698,16 @@ function spark(key, name, unit, max, more) {
 function shares(name, total, parts, free) {
   const look = (n, i) => `p${n === 'Other' ? 3 : Math.min(i, 2)}`;
   const bar = make('div', { className: 'shares', role: 'img',
-    'aria-label': [...parts, ['Free', free]].map(([n, v]) => `${n} ${gb(v)}`).join(', ') });
+    'aria-label': [...parts, ['Free', free]].map(([n, v]) => `${n} ${size(v)}`).join(', ') });
   parts.forEach(([n, v], i) => {
     const part = make('i', { className: look(n, i) });
     part.style.width = `${(v / total * 100).toFixed(2)}%`;
     bar.append(part);
   });
   return make('div', { className: 'memory' },
-    make('div', { className: 'bar' }, make('h2', {}, name), make('span', { className: 'mono quiet' }, `${gb(total - free)} of ${gb(total)}`)), bar,
-    make('div', { className: 'names' }, ...parts.map(([n, v], i) => make('span', {}, make('i', { className: look(n, i) }), n, make('b', {}, gb(v)))),
-      make('span', {}, 'Free', make('b', {}, gb(free)))));
+    make('div', { className: 'bar' }, make('h2', {}, name), make('span', { className: 'mono quiet' }, `${size(total - free)} of ${size(total)}`)), bar,
+    make('div', { className: 'names' }, ...parts.map(([n, v], i) => make('span', {}, make('i', { className: look(n, i) }), n, make('b', {}, size(v)))),
+      make('span', {}, 'Free', make('b', {}, size(free)))));
 }
 
 function hardware(data) {
