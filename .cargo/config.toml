@@ -1,0 +1,3 @@
+# Lets any machine with Rust build the static Linux binary, with no C compiler or cross toolchain.
+[target.x86_64-unknown-linux-musl]
+linker = "rust-lld"

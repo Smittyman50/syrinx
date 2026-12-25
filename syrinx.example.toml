@@ -1,0 +1,30 @@
+# Copy this to syrinx.toml, or /etc/syrinx/syrinx.toml with the service in deploy/.
+# Relative paths start from the folder this file is in.
+
+[server]
+listen = "0.0.0.0:8880"
+voices_dir = "/var/lib/syrinx/voices"
+default_engine = "qwen"
+# keys_file = "/var/lib/syrinx/keys.json"   # next to voices_dir when left out
+# require_keys = false                      # lets anyone who can reach the server use it
+# max_text_chars = 10000
+# max_upload_mb = 40
+
+# The name after "engines." is the model's name in the API.
+[engines.qwen]
+adapter = "qwentts"
+program = "/opt/engines/qwentts/tts-server"
+model = "/opt/models/qwen-talker-1.7b-base-Q8_0.gguf"
+codec = "/opt/models/qwen-tokenizer-12hz-Q8_0.gguf"
+device = "cpu"                # cpu, gpu, or auto (what the engine finds). A GPU that fails means the CPU
+slots = 1                     # requests spoken at the same time; more wait their turn
+keep_loaded = true            # the only choice for now
+# aliases = ["tts-1"]         # other names clients may use for this model
+# queue_limit = 32            # how many may wait
+# start_timeout_seconds = 300
+# stall_timeout_seconds = 120 # no sound for this long: the engine is stuck, and is restarted
+# Only for the qwentts adapter:
+# gpu_device = "CUDA0"        # for device = "gpu"
+# language = "English"        # when a request names none; otherwise the engine guesses
+# max_reference_seconds = 30.0
+# extra_args = []

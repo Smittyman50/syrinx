@@ -1,0 +1,6 @@
+/target
+/syrinx.toml
+*.env
+keys.json
+keys.used.json
+/dist

@@ -1,0 +1,188 @@
+//! The config file. Unknown settings are errors, so a typo is noticed at start.
+
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail, ensure};
+use serde::Deserialize;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub server: ServerConfig,
+    #[serde(default)]
+    pub engines: BTreeMap<String, EngineConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerConfig {
+    pub listen: SocketAddr,
+    pub voices_dir: PathBuf,
+    pub default_engine: String,
+    /// Where key hashes are kept. Next to the voices folder when left out, never inside it: a
+    /// backup of the voices shouldn't carry the keys.
+    pub keys_file: Option<PathBuf>,
+    #[serde(default = "yes")]
+    pub require_keys: bool,
+    /// The largest request that adds a voice. Base64 makes a recording a third larger.
+    #[serde(default = "default_upload")]
+    pub max_upload_mb: usize,
+    #[serde(default = "default_text")]
+    pub max_text_chars: usize,
+}
+
+/// What every engine has. Whatever else is in its section belongs to its adapter.
+#[derive(Debug, Clone, Deserialize)]
+pub struct EngineConfig {
+    pub adapter: String,
+    pub program: PathBuf,
+    #[serde(default)]
+    pub device: Device,
+    #[serde(default = "one")]
+    pub slots: usize,
+    #[serde(default = "yes")]
+    pub keep_loaded: bool,
+    /// Other names clients may use for this model.
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    /// Requests that may wait for a slot before new ones are told to come back later.
+    #[serde(default = "default_queue")]
+    pub queue_limit: usize,
+    #[serde(default = "default_start")]
+    pub start_timeout_seconds: u64,
+    /// An engine that makes no sound for this long is taken to be stuck, and is restarted.
+    #[serde(default = "default_stall")]
+    pub stall_timeout_seconds: u64,
+    #[serde(flatten)]
+    pub options: toml::Table,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Device {
+    Cpu,
+    Gpu,
+    #[default]
+    Auto,
+}
+
+fn yes() -> bool {
+    true
+}
+fn one() -> usize {
+    1
+}
+fn default_upload() -> usize {
+    40
+}
+fn default_text() -> usize {
+    10_000
+}
+fn default_queue() -> usize {
+    32
+}
+fn default_start() -> u64 {
+    300
+}
+fn default_stall() -> u64 {
+    120
+}
+
+impl Config {
+    pub fn load(path: &Path) -> Result<Config> {
+        let text =
+            std::fs::read_to_string(path).with_context(|| format!("can't read the config file {}", path.display()))?;
+        let base = std::path::absolute(path)?;
+        Config::parse(&text, base.parent().unwrap_or(Path::new(".")))
+            .with_context(|| format!("in the config file {}", path.display()))
+    }
+
+    /// `base` is what relative paths in the file start from.
+    pub fn parse(text: &str, base: &Path) -> Result<Config> {
+        let mut config: Config = toml::from_str(text)?;
+        let server = &mut config.server;
+        server.voices_dir = base.join(&server.voices_dir);
+        let beside = server.voices_dir.with_file_name("keys.json");
+        server.keys_file = Some(server.keys_file.as_ref().map_or(beside, |k| base.join(k)));
+        for engine in config.engines.values_mut() {
+            engine.program = base.join(&engine.program);
+        }
+        config.check()?;
+        Ok(config)
+    }
+
+    pub fn keys_file(&self) -> &Path {
+        self.server.keys_file.as_deref().expect("set by parse")
+    }
+
+    fn check(&self) -> Result<()> {
+        ensure!(
+            self.engines.contains_key(&self.server.default_engine),
+            "default_engine is {:?}, but there is no [engines.{}] section",
+            self.server.default_engine,
+            self.server.default_engine
+        );
+        let mut names: BTreeMap<String, &str> = BTreeMap::new();
+        for (id, engine) in &self.engines {
+            // The id is also a folder name inside each voice.
+            ensure!(
+                crate::voices::check_name(id).is_ok_and(|n| &n == id),
+                "engine name {id:?}: use lowercase letters, digits and . - _"
+            );
+            ensure!(engine.slots >= 1, "[engines.{id}] slots must be at least 1");
+            if !engine.keep_loaded {
+                bail!(
+                    "[engines.{id}] keep_loaded = false: loading an engine on demand isn't built yet, so it has to be true"
+                );
+            }
+            for name in engine.aliases.iter().chain([id]) {
+                if let Some(other) = names.insert(name.to_lowercase(), id) {
+                    bail!("the model name {name:?} is used by both {other} and {id}");
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SKETCH: &str = r#"
+        [server]
+        listen = "0.0.0.0:8880"
+        voices_dir = "data/voices"
+        default_engine = "qwen"
+        [engines.qwen]
+        adapter = "qwentts"
+        program = "tts-server"
+        model = "a.gguf"
+        device = "cpu"
+    "#;
+
+    #[test]
+    fn defaults_are_safe() {
+        let c = Config::parse(SKETCH, Path::new("/etc/syrinx")).unwrap();
+        assert!(c.server.require_keys);
+        assert_eq!(c.server.voices_dir, Path::new("/etc/syrinx").join("data/voices"));
+        assert_eq!(c.keys_file(), Path::new("/etc/syrinx").join("data/keys.json"));
+        assert_eq!(c.engines["qwen"].options["model"].as_str(), Some("a.gguf"));
+    }
+
+    #[test]
+    fn mistakes_are_named() {
+        let fails = |from: &str, to: &str| {
+            let text = SKETCH.replace(from, to);
+            assert_ne!(text, SKETCH);
+            Config::parse(&text, Path::new("/")).unwrap_err().to_string()
+        };
+        assert!(fails("default_engine = \"qwen\"", "default_engine = \"zonos\"").contains("zonos"));
+        assert!(fails("voices_dir", "voice_dir").contains("voice_dir"));
+        assert!(fails("device = \"cpu\"", "keep_loaded = false").contains("isn't built yet"));
+        assert!(fails("device = \"cpu\"", "slots = 0").contains("slots"));
+        assert!(fails("device = \"cpu\"", "aliases = [\"Qwen\"]").contains("used by both"));
+    }
+}

@@ -1,0 +1,29 @@
+# /etc/systemd/system/syrinx.service
+# First: useradd --system --home-dir /var/lib/syrinx --shell /usr/sbin/nologin syrinx
+[Unit]
+Description=Syrinx speech server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=syrinx
+Group=syrinx
+Environment=SYRINX_CONFIG=/etc/syrinx/syrinx.toml
+ExecStart=/usr/local/bin/syrinx serve
+Restart=on-failure
+RestartSec=5
+# Only Syrinx is asked to stop; it lets speech finish and then stops its engines.
+KillMode=mixed
+TimeoutStopSec=30
+StateDirectory=syrinx
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+
+[Install]
+WantedBy=multi-user.target

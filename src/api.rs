@@ -1,0 +1,491 @@
+//! The HTTP API. Speech and models follow OpenAI's; the voice calls follow qwentts.cpp's.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::{Body, to_bytes};
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use bytes::Bytes;
+use futures_util::StreamExt;
+use futures_util::stream;
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Map, Value, json};
+use tokio::time::{Instant, timeout};
+
+use crate::adapters::{EngineError, PcmStream, SpeechRequest};
+use crate::audio;
+use crate::config::ServerConfig;
+use crate::engine::{Engine, Lease, Unavailable};
+use crate::keys::{KeyStore, Permission};
+use crate::voices::{Library, NewVoice, Voice};
+
+pub struct App {
+    pub config: ServerConfig,
+    pub keys: KeyStore,
+    pub library: Arc<Library>,
+    /// The default one first.
+    pub engines: Vec<Arc<Engine>>,
+    pub started: jiff::Timestamp,
+}
+
+type Shared = State<Arc<App>>;
+type Answer = Result<Response, ApiError>;
+
+pub fn router(app: Arc<App>) -> Router {
+    Router::new()
+        .route("/health", get(health))
+        .route("/v1/models", get(models))
+        .route("/v1/audio/speech", post(speech))
+        .route("/v1/audio/voices", get(voices).post(add_voice))
+        .route("/v1/audio/voices/{name}", delete(delete_voice))
+        .method_not_allowed_fallback(|| async {
+            ApiError::new(StatusCode::METHOD_NOT_ALLOWED, "this address doesn't take that method")
+        })
+        .fallback(|| async { ApiError::new(StatusCode::NOT_FOUND, "there is nothing at this address") })
+        .with_state(app)
+}
+
+// --------------------------------------------------------------------- errors
+
+#[derive(Debug)]
+struct ApiError {
+    status: StatusCode,
+    message: String,
+}
+
+impl ApiError {
+    fn new(status: StatusCode, message: impl Into<String>) -> ApiError {
+        ApiError { status, message: message.into() }
+    }
+
+    fn bad(message: impl Into<String>) -> ApiError {
+        ApiError::new(StatusCode::BAD_REQUEST, message)
+    }
+
+    /// Something went wrong here. The log says what; the client gets no paths.
+    fn internal(what: &str, e: &anyhow::Error) -> ApiError {
+        tracing::error!("{what}: {e:#}");
+        ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("{what}; the server's log says why"))
+    }
+
+    fn engine(engine: &Engine, e: EngineError) -> ApiError {
+        let status = match e {
+            EngineError::Rejected(_) => StatusCode::BAD_REQUEST,
+            EngineError::Failed(_) => StatusCode::BAD_GATEWAY,
+        };
+        ApiError::new(status, format!("{} couldn't do it: {e}", engine.id))
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let kind = match self.status {
+            StatusCode::UNAUTHORIZED => "authentication_error",
+            StatusCode::FORBIDDEN => "permission_error",
+            StatusCode::NOT_FOUND => "not_found_error",
+            s if s.is_client_error() => "invalid_request_error",
+            _ => "server_error",
+        };
+        let body = json!({"error": {"message": self.message, "type": kind}});
+        let mut response = (self.status, axum::Json(body)).into_response();
+        let headers = response.headers_mut();
+        if self.status == StatusCode::UNAUTHORIZED {
+            headers.insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+        }
+        if self.status == StatusCode::SERVICE_UNAVAILABLE {
+            headers.insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
+        }
+        response
+    }
+}
+
+impl App {
+    /// Called before anything of the request's body is read. Returns the key's name, for the log.
+    fn allow(&self, headers: &HeaderMap, wanted: Permission) -> Result<String, ApiError> {
+        if !self.config.require_keys {
+            return Ok("-".into());
+        }
+        let sent = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.split_once(' '));
+        let Some((_, secret)) = sent.filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer")) else {
+            return Err(ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "this server needs an API key, sent as \"Authorization: Bearer <key>\"",
+            ));
+        };
+        let key = self
+            .keys
+            .check(secret.trim())
+            .map_err(|e| ApiError::internal("the API keys can't be read", &e))?
+            .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "this API key isn't valid"))?;
+        if !key.permissions.contains(&wanted) {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                format!("the API key {:?} doesn't have the permission {wanted}", key.name),
+            ));
+        }
+        Ok(key.name)
+    }
+
+    fn engine_called(&self, name: &str) -> Result<&Arc<Engine>, ApiError> {
+        self.engines.iter().find(|e| e.is_called(name)).ok_or_else(|| {
+            let have: Vec<_> = self.engines.iter().map(|e| e.id.as_str()).collect();
+            ApiError::new(StatusCode::NOT_FOUND, format!("there is no model {name:?}; there is: {}", have.join(", ")))
+        })
+    }
+
+    fn engines_for(&self, voice: &Voice) -> Vec<&Arc<Engine>> {
+        self.engines.iter().filter(|e| voice.unusable_by(&*e.adapter).is_none()).collect()
+    }
+
+    /// The model asked for, or else the voice's own, or else the first that can speak it.
+    fn choose(&self, voice: &Voice, model: Option<&str>) -> Result<&Arc<Engine>, ApiError> {
+        let able = self.engines_for(voice);
+        let name = &voice.meta.name;
+        if let Some(model) = model {
+            let engine = self.engine_called(model)?;
+            return match voice.unusable_by(&*engine.adapter) {
+                None => Ok(engine),
+                Some(why) => {
+                    let can: Vec<_> = able.iter().map(|e| e.id.as_str()).collect();
+                    let can = if can.is_empty() {
+                        "no model can".into()
+                    } else {
+                        format!("it works with: {}", can.join(", "))
+                    };
+                    Err(ApiError::bad(format!("{} can't speak the voice {name:?}: {why}; {can}", engine.id)))
+                }
+            };
+        }
+        let own = voice.meta.default_model.as_deref();
+        able.iter()
+            .find(|e| own.is_some_and(|m| e.is_called(m)))
+            .or(able.first())
+            .copied()
+            .ok_or_else(|| ApiError::bad(format!("no model can speak the voice {name:?}")))
+    }
+}
+
+async fn blocking<T: Send + 'static>(
+    what: &str,
+    work: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> Result<T, ApiError> {
+    let done = tokio::task::spawn_blocking(work).await.unwrap_or_else(|e| Err(e.into()));
+    done.map_err(|e| ApiError::internal(what, &e))
+}
+
+async fn read_json<T: DeserializeOwned>(body: Body, limit: usize) -> Result<T, ApiError> {
+    let data = to_bytes(body, limit).await.map_err(|_| {
+        let size = format!("the request is larger than {:.1} MB, or was cut off", limit as f64 / 1e6);
+        ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, size)
+    })?;
+    // Only where it went wrong: the full message can quote the text to speak.
+    serde_json::from_slice(&data).map_err(|e| {
+        use serde_json::error::Category;
+        ApiError::bad(match e.classify() {
+            Category::Data => {
+                format!("a field is missing or has the wrong type (line {}, column {})", e.line(), e.column())
+            }
+            _ => "the request isn't valid JSON".into(),
+        })
+    })
+}
+
+async fn lease(engine: &Engine) -> Result<Lease, ApiError> {
+    engine.lease().await.map_err(|e| {
+        if let Unavailable::Failed(_) = e {
+            tracing::warn!(engine = engine.id, "refused a request: {e}");
+        }
+        ApiError::new(StatusCode::SERVICE_UNAVAILABLE, format!("the model {} can't be used now: {e}", engine.id))
+    })
+}
+
+// --------------------------------------------------------------------- lists
+
+async fn health() -> Response {
+    axum::Json(json!({"status": "ok"})).into_response()
+}
+
+async fn models(State(app): Shared, headers: HeaderMap) -> Answer {
+    app.allow(&headers, Permission::Speak)?;
+    let data: Vec<Value> = app
+        .engines
+        .iter()
+        .enumerate()
+        .map(|(i, e)| {
+            json!({
+                "id": e.id,
+                "object": "model",
+                "created": app.started.as_second(),
+                "owned_by": "syrinx",
+                "default": i == 0,
+                "loaded": e.is_loaded(),
+                "can_clone": e.adapter.limits().can_clone,
+            })
+        })
+        .collect();
+    Ok(axum::Json(json!({"object": "list", "data": data})).into_response())
+}
+
+async fn voices(State(app): Shared, headers: HeaderMap) -> Answer {
+    app.allow(&headers, Permission::Speak)?;
+    let library = app.library.clone();
+    let (voices, _) = blocking("the voices can't be read", move || library.list()).await?;
+    let voices: Vec<Value> = voices
+        .iter()
+        .map(|v| {
+            let models: Vec<_> = app.engines_for(v).iter().map(|e| e.id.clone()).collect();
+            let default = app.choose(v, None).ok().map(|e| e.id.clone());
+            json!({"name": v.meta.name, "kind": "registered", "models": models, "default_model": default})
+        })
+        .collect();
+    Ok(axum::Json(json!({"voices": voices, "saved": true})).into_response())
+}
+
+// --------------------------------------------------------------------- speaking
+
+#[derive(Deserialize)]
+struct Speech {
+    input: String,
+    voice: String,
+    model: Option<String>,
+    response_format: Option<String>,
+    speed: Option<f64>,
+    #[serde(flatten)]
+    options: Map<String, Value>,
+}
+
+async fn speech(State(app): Shared, headers: HeaderMap, body: Body) -> Answer {
+    let key = app.allow(&headers, Permission::Speak)?;
+    let request: Speech = read_json(body, 1_000_000).await?;
+    let text = request.input.trim();
+    let chars = text.chars().count();
+    if text.is_empty() {
+        return Err(ApiError::bad("'input' has no text to speak"));
+    }
+    if chars > app.config.max_text_chars {
+        return Err(ApiError::bad(format!(
+            "'input' has {chars} characters, and this server takes {} at a time",
+            app.config.max_text_chars
+        )));
+    }
+    let as_wav = match request.response_format.as_deref() {
+        None | Some("pcm") => false,
+        Some("wav") => true,
+        Some(_) => return Err(ApiError::bad("'response_format' can be pcm or wav")),
+    };
+    if request.speed.is_some_and(|s| s != 1.0) {
+        return Err(ApiError::bad("'speed' can only be 1"));
+    }
+
+    let (library, name) = (app.library.clone(), request.voice.clone());
+    let voice = blocking("the voice can't be read", move || library.get(&name)).await?.ok_or_else(|| {
+        let shown: String = request.voice.chars().take(64).collect();
+        ApiError::new(StatusCode::NOT_FOUND, format!("there is no voice called {shown:?}"))
+    })?;
+    let name = voice.meta.name.clone();
+    let model = request.model.as_deref().filter(|m| !m.is_empty());
+    let engine = app.choose(&voice, model)?.clone();
+
+    // From here on, a client that hangs up drops this function where it is, and its turn with it.
+    let asked = Instant::now();
+    let lease = lease(&engine).await?;
+    let waited = asked.elapsed();
+    let failed = |e: EngineError| {
+        tracing::warn!(engine = engine.id, voice = name, "couldn't speak: {e}");
+        ApiError::engine(&engine, e)
+    };
+    let prepared = engine
+        .clone()
+        .prepared(app.library.clone(), voice)
+        .await
+        .map_err(|e| ApiError::internal("the voice can't be prepared", &e))?;
+    let limit = Duration::from_secs(engine.config.stall_timeout_seconds);
+    let first = timeout(limit, async {
+        engine.load_voice(&lease.instance, &name, &prepared).await?;
+        let request = SpeechRequest { text, voice: &name, prepared: &prepared, options: &request.options };
+        let mut sound = engine.adapter.speak(&lease.instance.endpoint, request).await?;
+        // The status goes out with the first sound, so a failure before it is still an error status.
+        loop {
+            match sound.next().await {
+                Some(Ok(piece)) if piece.is_empty() => {}
+                Some(Ok(piece)) => return Ok((piece, sound)),
+                Some(Err(e)) => return Err(e),
+                None => return Err(EngineError::Failed("it made no sound".into())),
+            }
+        }
+    })
+    .await;
+    let (first, sound) = match first {
+        Ok(done) => done.map_err(failed)?,
+        Err(_) => {
+            lease.instance.is_stuck();
+            return Err(failed(EngineError::Failed(format!("it made no sound for {} seconds", limit.as_secs()))));
+        }
+    };
+    tracing::info!(
+        engine = engine.id,
+        voice = name,
+        key,
+        chars,
+        waited_ms = waited.as_millis() as u64,
+        first_sound_ms = asked.elapsed().as_millis() as u64,
+        "speaking"
+    );
+    let speaking =
+        Speaking { first: Some(first), sound, lease, engine, limit, asked, bytes: 0, end: "the listener left" };
+
+    if as_wav {
+        let mut speaking = speaking;
+        let mut pcm = Vec::new();
+        while let Some(piece) = speaking.next().await {
+            pcm.extend_from_slice(&piece.map_err(|e| ApiError::engine(&speaking.engine, e))?);
+        }
+        let headers = [(header::CONTENT_TYPE, "audio/wav")];
+        return Ok((headers, audio::wav_file(&pcm, audio::RATE)).into_response());
+    }
+    let pieces = stream::unfold(speaking, |mut s| async move {
+        let piece = s.next().await?;
+        // An error here cuts the connection, so the client can tell it isn't the end.
+        Some((piece, s))
+    });
+    let headers = [
+        (header::CONTENT_TYPE, "audio/pcm"),
+        (header::CACHE_CONTROL, "no-cache"),
+        (header::HeaderName::from_static("x-accel-buffering"), "no"),
+    ];
+    Ok((headers, Body::from_stream(pieces)).into_response())
+}
+
+/// Speech in progress. Dropped when it ends or when the client hangs up: that closes the connection
+/// to the engine, which then stops, and gives the turn to the next request.
+struct Speaking {
+    first: Option<Bytes>,
+    sound: PcmStream,
+    lease: Lease,
+    engine: Arc<Engine>,
+    limit: Duration,
+    asked: Instant,
+    bytes: usize,
+    end: &'static str,
+}
+
+impl Speaking {
+    async fn next(&mut self) -> Option<Result<Bytes, EngineError>> {
+        if self.end == "failed" {
+            return None;
+        }
+        let piece = match self.first.take() {
+            Some(first) => Some(Ok(first)),
+            None => timeout(self.limit, self.sound.next()).await.unwrap_or_else(|_| {
+                self.lease.instance.is_stuck();
+                Some(Err(EngineError::Failed("it stopped making sound".into())))
+            }),
+        };
+        match &piece {
+            Some(Ok(p)) => self.bytes += p.len(),
+            Some(Err(e)) => {
+                self.end = "failed";
+                tracing::warn!(engine = self.engine.id, "speech was cut off: {e}");
+            }
+            None => self.end = "done",
+        }
+        piece
+    }
+}
+
+impl Drop for Speaking {
+    fn drop(&mut self) {
+        let sound = self.bytes as f64 / f64::from(audio::RATE * 2);
+        let took = self.asked.elapsed().as_secs_f64();
+        tracing::info!(engine = self.engine.id, "{}: {sound:.1} s of sound in {took:.1} s", self.end);
+    }
+}
+
+// --------------------------------------------------------------------- the voice library
+
+#[derive(Deserialize)]
+struct Upload {
+    name: String,
+    wav_b64: String,
+    #[serde(default)]
+    ref_text: String,
+    default_model: Option<String>,
+    person: Option<String>,
+    agreed_on: Option<String>,
+}
+
+async fn add_voice(State(app): Shared, headers: HeaderMap, body: Body) -> Answer {
+    let key = app.allow(&headers, Permission::ManageVoices)?;
+    let upload: Upload = read_json(body, app.config.max_upload_mb * 1_000_000).await?;
+    let default_model = match &upload.default_model {
+        Some(m) => Some(app.engine_called(m)?.id.clone()),
+        None => None,
+    };
+    let agreed_on = match &upload.agreed_on {
+        Some(d) => Some(d.parse().map_err(|_| ApiError::bad("'agreed_on' has to be a date like 2026-12-24"))?),
+        None => None,
+    };
+    let read = tokio::task::spawn_blocking(move || {
+        let wav = STANDARD
+            .decode(upload.wav_b64.split_ascii_whitespace().collect::<String>())
+            .map_err(|_| anyhow::anyhow!("'wav_b64' isn't valid base64"))?;
+        let mut new = NewVoice::new(&upload.name, wav, &upload.ref_text)?;
+        new.default_model = default_model;
+        new.person = upload.person.map(|p| crate::voices::tidy(&p)).filter(|p| !p.is_empty());
+        new.agreed_on = agreed_on;
+        anyhow::Ok(new)
+    });
+    let new = read.await.unwrap_or_else(|e| Err(e.into())).map_err(|e| ApiError::bad(format!("{e:#}")))?;
+
+    let mut able = Vec::new();
+    let mut reasons = Vec::new();
+    for engine in &app.engines {
+        match new.unusable_by(&*engine.adapter) {
+            None => able.push(engine),
+            Some(why) => reasons.push(format!("{}: {why}", engine.id)),
+        }
+    }
+    if able.is_empty() {
+        return Err(ApiError::bad(format!("no model can use this recording ({})", reasons.join("; "))));
+    }
+
+    // An engine that is up gets it first, so one that can't use the recording says so now and not
+    // when somebody is waiting to hear it. One that is away gets it when it's back.
+    for engine in able.into_iter().filter(|e| e.is_loaded()) {
+        let Ok(lease) = engine.lease().await else { continue };
+        let prepared =
+            new.prepare(&*engine.adapter).map_err(|e| ApiError::internal("the recording can't be prepared", &e))?;
+        let limit = Duration::from_secs(engine.config.stall_timeout_seconds);
+        match timeout(limit, engine.load_voice(&lease.instance, &new.name, &prepared)).await {
+            Ok(Err(e @ EngineError::Rejected(_))) => return Err(ApiError::engine(engine, e)),
+            Ok(Err(e)) => tracing::warn!(engine = engine.id, "will get the voice {} later: {e}", new.name),
+            Err(_) => lease.instance.is_stuck(),
+            Ok(Ok(())) => {}
+        }
+    }
+    let (library, name) = (app.library.clone(), new.name.clone());
+    blocking("the voice can't be saved", move || library.add(&new)).await?;
+    tracing::info!(key, "saved the voice {name}");
+    Ok(axum::Json(json!({"name": name, "status": "registered"})).into_response())
+}
+
+async fn delete_voice(State(app): Shared, headers: HeaderMap, Path(name): Path<String>) -> Answer {
+    let key = app.allow(&headers, Permission::ManageVoices)?;
+    let (library, wanted) = (app.library.clone(), name.clone());
+    if !blocking("the voice can't be deleted", move || library.delete(&wanted)).await? {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "there is no voice with this name"));
+    }
+    let name = name.trim().to_ascii_lowercase();
+    for engine in &app.engines {
+        engine.forget_voice(&name).await;
+    }
+    tracing::info!(key, "deleted the voice {name}");
+    Ok(axum::Json(json!({"name": name, "status": "deleted"})).into_response())
+}

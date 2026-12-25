@@ -1,0 +1,456 @@
+//! The whole server over real HTTP, with a fake engine started as a real program.
+
+use std::path::PathBuf;
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+use futures_util::StreamExt;
+use reqwest::{Client, RequestBuilder, Response};
+use serde_json::{Value, json};
+use syrinx::audio::Sound;
+use syrinx::config::Config;
+use syrinx::keys::{KeyStore, Permission};
+use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
+use tokio::time::sleep;
+use tokio_util::sync::CancellationToken;
+
+/// Cargo builds the examples along with the tests, in a folder next to the program's.
+fn fake_engine() -> PathBuf {
+    let name = format!("fake-tts-server{}", std::env::consts::EXE_SUFFIX);
+    let path = program().with_file_name("examples").join(name);
+    assert!(path.exists(), "{} isn't built: run cargo test without choosing targets", path.display());
+    path
+}
+
+/// Where the tests are run on another machine than they were built on, SYRINX_PROGRAM says where it is.
+fn program() -> PathBuf {
+    std::env::var_os("SYRINX_PROGRAM").map_or_else(|| env!("CARGO_BIN_EXE_syrinx").into(), PathBuf::from)
+}
+
+struct Bench {
+    dir: tempfile::TempDir,
+    url: String,
+    http: Client,
+    all: String,
+    speak: String,
+    running: Option<(CancellationToken, JoinHandle<anyhow::Result<()>>)>,
+}
+
+impl Bench {
+    /// A server with these lines in each engine's section, and this in the "model" file.
+    async fn start(engines: &[(&str, &str)], control: Value) -> Bench {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = format!(
+            "[server]\nlisten = '127.0.0.1:0'\nvoices_dir = 'data/voices'\ndefault_engine = '{}'\n",
+            engines[0].0
+        );
+        for (id, more) in engines {
+            config += &format!(
+                "[engines.{id}]\nadapter = 'qwentts'\nprogram = '{}'\nmodel = '{id}.json'\ncodec = 'c'\n{more}\n",
+                fake_engine().display()
+            );
+            std::fs::write(dir.path().join(format!("{id}.json")), control.to_string()).unwrap();
+        }
+        std::fs::write(dir.path().join("syrinx.toml"), config).unwrap();
+        let keys = KeyStore::open(&dir.path().join("data/keys.json")).unwrap();
+        let mut bench = Bench {
+            all: keys.add("all", &[Permission::Speak, Permission::ManageVoices]).unwrap(),
+            speak: keys.add("speak", &[Permission::Speak]).unwrap(),
+            http: Client::builder().no_proxy().build().unwrap(),
+            url: String::new(),
+            running: None,
+            dir,
+        };
+        bench.serve().await;
+        bench
+    }
+
+    async fn serve(&mut self) {
+        let config = Config::load(&self.path("syrinx.toml")).unwrap();
+        let listener = TcpListener::bind(config.server.listen).await.unwrap();
+        self.url = format!("http://{}", listener.local_addr().unwrap());
+        let (stop, base) = (CancellationToken::new(), self.dir.path().to_owned());
+        let until = stop.clone();
+        let task = tokio::spawn(async move { syrinx::server::run(config, &base, listener, until).await });
+        self.running = Some((stop, task));
+    }
+
+    async fn stop(&mut self) {
+        let (stop, task) = self.running.take().unwrap();
+        stop.cancel();
+        task.await.unwrap().unwrap();
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.path().join(name)
+    }
+
+    fn control(&self, value: Value) {
+        std::fs::write(self.path("qwen.json"), value.to_string()).unwrap();
+    }
+
+    /// What the engine did, one line each.
+    fn log(&self) -> Vec<String> {
+        let text = std::fs::read_to_string(self.path("qwen.json.log")).unwrap_or_default();
+        text.lines().map(str::to_owned).collect()
+    }
+
+    fn logged(&self, start: &str) -> usize {
+        self.log().iter().filter(|l| l.starts_with(start)).count()
+    }
+
+    async fn until(&self, what: &str, done: impl Fn(&Bench) -> bool) {
+        let begun = Instant::now();
+        while !done(self) {
+            assert!(begun.elapsed() < Duration::from_secs(20), "{what} never happened: {:?}", self.log());
+            sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    fn get(&self, path: &str) -> RequestBuilder {
+        self.http.get(format!("{}{path}", self.url)).bearer_auth(&self.all)
+    }
+
+    async fn json(&self, path: &str) -> Value {
+        self.get(path).send().await.unwrap().json().await.unwrap()
+    }
+
+    async fn loaded(&self) {
+        let begun = Instant::now();
+        while self.json("/v1/models").await["data"][0]["loaded"] != true {
+            assert!(begun.elapsed() < Duration::from_secs(20), "the engine never loaded: {:?}", self.log());
+            sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    async fn add(&self, body: Value) -> Response {
+        self.http.post(format!("{}/v1/audio/voices", self.url)).bearer_auth(&self.all).json(&body).send().await.unwrap()
+    }
+
+    async fn add_duke(&self) {
+        let added = self.add(json!({"name": "Duke", "ref_text": "It is time.", "wav_b64": recording(4.0)})).await;
+        assert_eq!(added.status(), 200, "{}", added.text().await.unwrap());
+    }
+
+    fn say(&self, body: Value) -> RequestBuilder {
+        self.http.post(format!("{}/v1/audio/speech", self.url)).bearer_auth(&self.speak).json(&body)
+    }
+
+    async fn say_as_duke(&self) -> Response {
+        self.say(json!({"model": "qwen", "voice": "duke", "input": "Hello.", "response_format": "pcm"}))
+            .send()
+            .await
+            .unwrap()
+    }
+}
+
+fn recording(seconds: f64) -> String {
+    let samples = (0..(seconds * 24_000.0) as i32).map(|i| (i % 200) as i16 * 50).collect();
+    base64::engine::general_purpose::STANDARD.encode(Sound { rate: 24_000, samples }.to_wav())
+}
+
+async fn problem(response: Response, status: u16) -> String {
+    assert_eq!(response.status(), status);
+    let body: Value = response.json().await.unwrap();
+    body["error"]["message"].as_str().unwrap().to_owned()
+}
+
+fn is_running(id: u32) -> bool {
+    if cfg!(windows) {
+        let out = Command::new("tasklist").args(["/nh", "/fi", &format!("pid eq {id}")]).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).contains(&id.to_string())
+    } else {
+        // One that ended but wasn't collected yet still has a folder.
+        std::fs::read_to_string(format!("/proc/{id}/stat")).is_ok_and(|s| !s.contains(") Z "))
+    }
+}
+
+fn engine_process(log: &[String]) -> u32 {
+    let line = log.iter().rfind(|l| l.starts_with("start ")).unwrap();
+    line.rsplit(' ').next().unwrap().parse().unwrap()
+}
+
+#[tokio::test]
+async fn speaks_as_agent_hq_asks() {
+    let b = Bench::start(&[("qwen", "device = 'cpu'")], json!({"gap_ms": 150})).await;
+    b.loaded().await;
+    b.add_duke().await;
+
+    let list = b.json("/v1/audio/voices").await;
+    assert_eq!(list["saved"], true);
+    assert_eq!(
+        list["voices"],
+        json!([{"name": "duke", "kind": "registered", "models": ["qwen"], "default_model": "qwen"}])
+    );
+
+    let begun = Instant::now();
+    let answer = b.say_as_duke().await;
+    assert_eq!((answer.status().as_u16(), &answer.headers()["content-type"]), (200, &"audio/pcm".parse().unwrap()));
+    let mut sound = answer.bytes_stream();
+    let mut size = sound.next().await.unwrap().unwrap().len();
+    let first = begun.elapsed();
+    while let Some(piece) = sound.next().await {
+        size += piece.unwrap().len();
+    }
+    assert_eq!(size, 10_000);
+    assert!(begun.elapsed() - first > Duration::from_millis(400), "it's sent as it's made");
+
+    let said = b.log().into_iter().rfind(|l| l.starts_with("speak ")).unwrap();
+    let said: Value = serde_json::from_str(&said[6..]).unwrap();
+    assert_eq!(said, json!({"input": "Hello.", "voice": "duke", "response_format": "pcm"}));
+
+    let wav = b.say(json!({"voice": "DUKE", "input": "Hi", "response_format": "wav", "language": "English", "x": 1}));
+    let wav = wav.send().await.unwrap();
+    assert_eq!(wav.headers()["content-type"], "audio/wav");
+    let sound = syrinx::audio::read_wav(&wav.bytes().await.unwrap()).unwrap();
+    assert_eq!((sound.rate, sound.samples.len()), (24_000, 5_000));
+    assert!(b.log().iter().any(|l| l.contains(r#""language":"English""#) && !l.contains(r#""x""#)));
+    assert_eq!(b.logged("voice duke"), 1, "the engine is given the voice once");
+}
+
+#[tokio::test]
+async fn keys_are_needed_and_limited() {
+    let b = Bench::start(&[("qwen", "")], json!({})).await;
+    let url = |path: &str| format!("{}{path}", b.url);
+    assert_eq!(b.http.get(url("/health")).send().await.unwrap().status(), 200);
+
+    let requests = |key: Option<&str>| {
+        [
+            b.http.get(url("/v1/models")),
+            b.http.get(url("/v1/audio/voices")),
+            b.http.post(url("/v1/audio/speech")).body("{}"),
+            b.http.post(url("/v1/audio/voices")).body("{}"),
+            b.http.delete(url("/v1/audio/voices/x")),
+        ]
+        .map(|r| if let Some(k) = key { r.bearer_auth(k) } else { r })
+    };
+    for request in requests(None).into_iter().chain(requests(Some("syr_wrong"))) {
+        assert!(problem(request.send().await.unwrap(), 401).await.contains("API key"));
+    }
+    for (request, status) in requests(Some(&b.speak)).into_iter().zip([200, 200, 400, 403, 403]) {
+        assert_eq!(request.send().await.unwrap().status(), status);
+    }
+
+    KeyStore::open(&b.path("data/keys.json")).unwrap().revoke("speak").unwrap();
+    let after = b.http.get(url("/v1/models")).bearer_auth(&b.speak).send().await.unwrap();
+    assert_eq!(after.status(), 401, "a revoked key stops working at once");
+}
+
+#[tokio::test]
+async fn voices_survive_a_restart() {
+    let mut b = Bench::start(&[("qwen", "")], json!({})).await;
+    b.loaded().await;
+    b.add_duke().await;
+    let old = engine_process(&b.log());
+    b.stop().await;
+    assert!(!is_running(old), "the engine stops with the server");
+
+    b.serve().await;
+    b.until("the voice is given again", |b| b.logged("voice duke") == 2).await;
+    assert_eq!(b.say_as_duke().await.bytes().await.unwrap().len(), 10_000);
+
+    let deleted = b.http.delete(format!("{}/v1/audio/voices/Duke", b.url)).bearer_auth(&b.all);
+    assert_eq!(deleted.try_clone().unwrap().send().await.unwrap().status(), 200);
+    assert_eq!(deleted.send().await.unwrap().status(), 404);
+    assert_eq!(b.logged("forget duke"), 1);
+    assert!(!b.path("data/voices/duke").exists());
+    assert!(problem(b.say_as_duke().await, 404).await.contains("duke"));
+}
+
+#[tokio::test]
+async fn failures_before_sound_are_errors() {
+    let b = Bench::start(&[("qwen", "stall_timeout_seconds = 2")], json!({})).await;
+    b.loaded().await;
+    b.add_duke().await;
+
+    b.control(json!({"speech": "refuse"}));
+    assert!(problem(b.say_as_duke().await, 502).await.contains("synthesis failed"));
+    b.control(json!({"speech": "silent"}));
+    assert!(problem(b.say_as_duke().await, 502).await.contains("no sound"));
+
+    b.control(json!({"speech": "cut"}));
+    let cut = b.say_as_duke().await;
+    assert_eq!(cut.status(), 200);
+    assert!(cut.bytes().await.is_err(), "speech that broke off mustn't look finished");
+
+    // An engine that dies, or hangs, is started again and gets its voices back.
+    for (n, mode) in ["die", "hang"].into_iter().enumerate() {
+        b.control(json!({"speech": mode}));
+        problem(b.say_as_duke().await, 502).await;
+        b.control(json!({}));
+        b.until("a new start", |b| b.logged("start") == n + 2).await;
+        assert_eq!(b.say_as_duke().await.bytes().await.unwrap().len(), 10_000, "after {mode}");
+    }
+}
+
+#[tokio::test]
+async fn requests_that_make_no_sense_are_refused() {
+    let b = Bench::start(&[("qwen", "")], json!({})).await;
+    b.loaded().await;
+    b.add_duke().await;
+    let ask = async |body: Value, status| problem(b.say(body).send().await.unwrap(), status).await;
+    ask(json!({"voice": "duke", "input": " "}), 400).await;
+    ask(json!({"voice": "duke"}), 400).await;
+    ask(json!({"voice": "duke", "input": "x".repeat(10_001)}), 400).await;
+    ask(json!({"voice": "duke", "input": "x", "response_format": "mp3"}), 400).await;
+    ask(json!({"voice": "duke", "input": "x", "speed": 2}), 400).await;
+    ask(json!({"voice": "../duke", "input": "x"}), 404).await;
+    assert!(ask(json!({"voice": "duke", "input": "x", "model": "zonos"}), 404).await.contains("there is: qwen"));
+    let quoted = ask(json!({"voice": "duke", "input": ["my secret"]}), 400).await;
+    assert!(!quoted.contains("secret"));
+
+    let add = async |body: Value| problem(b.add(body).await, 400).await;
+    let (good, long) = (recording(4.0), recording(31.0));
+    assert!(add(json!({"name": "a", "wav_b64": good})).await.contains("ref_text"));
+    assert!(add(json!({"name": "a", "ref_text": "x", "wav_b64": long})).await.contains("at most 30"));
+    assert!(add(json!({"name": "a", "ref_text": "x", "wav_b64": "SUQz"})).await.contains("WAV"));
+    assert!(add(json!({"name": "a", "ref_text": "x", "wav_b64": "?"})).await.contains("base64"));
+    assert!(add(json!({"name": "../a", "ref_text": "x", "wav_b64": good})).await.contains("name"));
+    b.control(json!({"refuse_voices": true}));
+    assert!(add(json!({"name": "a", "ref_text": "x", "wav_b64": good})).await.contains("cannot decode"));
+    assert_eq!(b.json("/v1/audio/voices").await["voices"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn hanging_up_stops_the_engine_and_frees_the_turn() {
+    let b = Bench::start(&[("qwen", "queue_limit = 1")], json!({"pieces": 1000, "gap_ms": 20})).await;
+    b.loaded().await;
+    b.add_duke().await;
+
+    let mut sound = b.say_as_duke().await.bytes_stream();
+    sound.next().await.unwrap().unwrap();
+
+    // The second waits for its turn. A third is one too many.
+    let request = json!({"voice": "duke", "input": "Second."});
+    let second = tokio::spawn(b.say(request.clone()).send());
+    sleep(Duration::from_millis(300)).await;
+    assert_eq!(b.logged("speak"), 1);
+    let refused = b.say(request.clone()).send().await.unwrap();
+    assert!(refused.headers().contains_key("retry-after"));
+    assert!(problem(refused, 503).await.contains("waiting"));
+
+    // One that gives up while it waits leaves the queue.
+    second.abort();
+    let _ = second.await;
+    sleep(Duration::from_millis(300)).await;
+    let second = tokio::spawn(b.say(request).send());
+
+    drop(sound);
+    b.until("the engine stops", |b| b.logged("stopped") == 1).await;
+    assert_eq!(second.await.unwrap().unwrap().status(), 200);
+    assert_eq!(b.logged("speak"), 2);
+}
+
+#[tokio::test]
+async fn hanging_up_during_a_wav_stops_the_engine() {
+    let b = Bench::start(&[("qwen", "")], json!({"pieces": 1000, "gap_ms": 20})).await;
+    b.loaded().await;
+    b.add_duke().await;
+    let request = tokio::spawn(b.say(json!({"voice": "duke", "input": "x", "response_format": "wav"})).send());
+    b.until("it speaks", |b| b.logged("speak") == 1).await;
+    request.abort();
+    b.until("the engine stops", |b| b.logged("stopped") == 1).await;
+}
+
+#[tokio::test]
+async fn loading_and_devices() {
+    let b = Bench::start(&[("qwen", "device = 'gpu'")], json!({"no_gpu": true, "load_ms": 1500})).await;
+    let models = b.json("/v1/models").await;
+    assert_eq!((&models["data"][0]["loaded"], &models["data"][0]["can_clone"]), (&json!(false), &json!(true)));
+    // Added while the engine is loading, and spoken as soon as it's there.
+    b.add_duke().await;
+    assert_eq!(b.say_as_duke().await.status(), 200);
+    let starts: Vec<_> = b.log().into_iter().filter(|l| l.starts_with("start")).collect();
+    assert!(
+        starts.len() == 2 && starts[0].starts_with("start CUDA0") && starts[1].starts_with("start CPU"),
+        "{starts:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_model_is_chosen() {
+    let engines = [("qwen", "aliases = ['tts-1']"), ("another", ""), ("short", "max_reference_seconds = 3.0")];
+    let b = Bench::start(&engines, json!({})).await;
+    b.loaded().await;
+    let models = b.json("/v1/models").await;
+    let ids: Vec<_> = models["data"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["qwen", "another", "short"], "the default one first");
+
+    b.add_duke().await;
+    let own = json!({"name": "mary", "ref_text": "x", "wav_b64": recording(4.0), "default_model": "Another"});
+    assert_eq!(b.add(own).await.status(), 200);
+    let list = b.json("/v1/audio/voices").await;
+    assert_eq!(list["voices"][0]["models"], json!(["qwen", "another"]));
+    assert_eq!(list["voices"][1]["default_model"], "another");
+
+    let ask = async |body: Value| b.say(body).send().await.unwrap();
+    assert_eq!(ask(json!({"voice": "duke", "input": "x", "model": "TTS-1"})).await.status(), 200);
+    assert_eq!(ask(json!({"voice": "duke", "input": "x"})).await.status(), 200);
+    assert_eq!(b.logged("speak"), 2);
+    assert_eq!(ask(json!({"voice": "mary", "input": "x"})).await.status(), 200);
+    assert_eq!(b.logged("speak"), 2, "the voice's own model speaks it");
+    let why = problem(ask(json!({"voice": "duke", "input": "x", "model": "short"})).await, 400).await;
+    assert!(why.contains("it works with: qwen, another"), "{why}");
+}
+
+/// The program itself: keys, import and serving, and what it logs.
+#[tokio::test]
+async fn from_the_command_line() {
+    let mut b = Bench::start(&[("qwen", "")], json!({})).await;
+    b.stop().await;
+    let config = b.path("syrinx.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    std::fs::write(&config, text.replace("127.0.0.1:0", &format!("127.0.0.1:{port}"))).unwrap();
+    b.url = format!("http://127.0.0.1:{port}");
+
+    let syrinx = || {
+        let mut c = Command::new(program());
+        c.arg("--config").arg(&config).env("RUST_LOG", "debug").env("NO_COLOR", "1");
+        c
+    };
+    let run = |args: &[&str]| {
+        let out = syrinx().args(args).output().unwrap();
+        (out.status.success(), String::from_utf8(out.stdout).unwrap())
+    };
+    let old = b.path("old");
+    std::fs::create_dir(&old).unwrap();
+    let wav = base64::engine::general_purpose::STANDARD.decode(recording(3.0)).unwrap();
+    std::fs::write(old.join("Duke.wav"), &wav).unwrap();
+    std::fs::write(old.join("Duke.txt"), "It is time.").unwrap();
+    std::fs::write(old.join("mary.wav"), &wav).unwrap();
+    let (ok, said) = run(&["voice", "import", old.to_str().unwrap()]);
+    assert!(!ok && said.contains("Duke: imported") && said.contains("mary: NOT IMPORTED"), "{said}");
+    assert!(run(&["voice", "set", "duke", "--person", "Duke Example", "--agreed-on", "2026-12-24"]).0);
+    assert!(run(&["voice", "list"]).1.contains("Duke Example, agreed on 2026-12-24"));
+    b.speak = run(&["key", "add", "Agent HQ"]).1.trim().to_owned();
+
+    let log = b.path("server.log");
+    let mut server = syrinx().arg("serve").stdout(std::fs::File::create(&log).unwrap()).spawn().unwrap();
+    let begun = Instant::now();
+    while b.http.get(format!("{}/health", b.url)).send().await.is_err() {
+        assert!(begun.elapsed() < Duration::from_secs(20));
+        sleep(Duration::from_millis(50)).await;
+    }
+    let spoken = b.say(json!({"voice": "duke", "input": "Confidential words."})).send().await.unwrap();
+    assert_eq!(spoken.bytes().await.unwrap().len(), 10_000);
+    assert!(run(&["key", "list"]).1.lines().any(|l| l.contains("Agent HQ") && !l.contains("never")));
+    assert!(run(&["key", "revoke", "agent hq"]).0);
+    problem(b.say_as_duke().await, 401).await;
+
+    // Killed, not asked to stop: the engine must not stay behind.
+    let engine = engine_process(&b.log());
+    assert!(is_running(engine));
+    server.kill().unwrap();
+    server.wait().unwrap();
+    b.until("the engine is gone", |_| !is_running(engine)).await;
+
+    let log = std::fs::read_to_string(&log).unwrap();
+    assert!(log.contains("speaking"), "{log}");
+    for secret in ["Confidential", "It is time", b.speak.as_str(), "RIFF"] {
+        assert!(!log.contains(secret), "{secret:?} is in the log");
+    }
+    assert!(b.path("data/voices/duke/recordings/01.wav").exists());
+}
