@@ -9,7 +9,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::Result;
 use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -17,8 +17,7 @@ use futures_util::{StreamExt, TryStreamExt};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use super::{Adapter, Endpoint, EngineError, Limits, PcmStream, Placement, SpeechRequest};
-use crate::audio::Sound;
+use super::{Adapter, Endpoint, EngineError, Limits, PcmStream, Placement, SpeechRequest, one_sound};
 use crate::config::EngineConfig;
 use crate::voices::{Prepared, Recording};
 
@@ -143,14 +142,9 @@ impl Adapter for QwenTts {
     }
 
     fn prepare(&self, recordings: &[Recording]) -> Result<BTreeMap<String, Vec<u8>>> {
-        let first = recordings.first().context("the voice has no recordings")?;
-        let rate = first.sound.rate;
-        ensure!(recordings.iter().all(|r| r.sound.rate == rate), "the voice's recordings differ in sample rate");
-        // It converts the sample rate itself, with a better filter than a simple one here would be.
-        let samples = recordings.iter().flat_map(|r| r.sound.samples.iter().copied()).collect();
         let text: Vec<&str> = recordings.iter().map(|r| r.transcript.as_str()).collect();
         Ok(BTreeMap::from([
-            (REFERENCE.to_owned(), Sound { rate, samples }.to_wav()),
+            (REFERENCE.to_owned(), one_sound(recordings)?.to_wav()),
             (TRANSCRIPT.to_owned(), text.join(" ").into_bytes()),
         ]))
     }

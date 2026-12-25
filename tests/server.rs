@@ -47,8 +47,11 @@ impl Bench {
             engines[0].0
         );
         for (id, more) in engines {
+            // Off in most tests, which count what the engine is asked.
+            let warm_up = if more.contains("warm_up") { "" } else { "warm_up = false" };
+            let adapter = if id.starts_with("zonos") { "zonos3" } else { "qwentts" };
             config += &format!(
-                "[engines.{id}]\nadapter = 'qwentts'\nprogram = '{}'\nmodel = '{id}.json'\ncodec = 'c'\n{more}\n",
+                "[engines.{id}]\nadapter = '{adapter}'\nprogram = '{}'\nmodel = '{id}.json'\ncodec = 'c'\n{more}\n{warm_up}\n",
                 fake_engine().display()
             );
             std::fs::write(dir.path().join(format!("{id}.json")), control.to_string()).unwrap();
@@ -93,7 +96,11 @@ impl Bench {
 
     /// What the engine did, one line each.
     fn log(&self) -> Vec<String> {
-        let text = std::fs::read_to_string(self.path("qwen.json.log")).unwrap_or_default();
+        self.log_of("qwen")
+    }
+
+    fn log_of(&self, engine: &str) -> Vec<String> {
+        let text = std::fs::read_to_string(self.path(&format!("{engine}.json.log"))).unwrap_or_default();
         text.lines().map(str::to_owned).collect()
     }
 
@@ -121,6 +128,18 @@ impl Bench {
         let begun = Instant::now();
         while self.json("/v1/models").await["data"][0]["loaded"] != true {
             assert!(begun.elapsed() < Duration::from_secs(20), "the engine never loaded: {:?}", self.log());
+            sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    async fn until_loaded(&self, engine: &str, loaded: bool) {
+        let begun = Instant::now();
+        loop {
+            let models = self.json("/v1/models").await["data"].as_array().unwrap().clone();
+            if models.iter().any(|m| m["id"] == engine && m["loaded"] == loaded) {
+                return;
+            }
+            assert!(begun.elapsed() < Duration::from_secs(20), "{engine} never became loaded = {loaded}");
             sleep(Duration::from_millis(20)).await;
         }
     }
@@ -370,6 +389,27 @@ async fn loading_and_devices() {
 }
 
 #[tokio::test]
+async fn voices_are_warmed_up_at_each_start() {
+    let mut b = Bench::start(&[("qwen", "warm_up = true")], json!({})).await;
+    b.loaded().await;
+    b.add_duke().await;
+    assert_eq!(b.logged("speak"), 0);
+    b.stop().await;
+    b.serve().await;
+    b.until("the voice is warmed up", |b| b.logged("finished") == 1).await;
+    assert!(b.log().iter().any(|l| l.starts_with("speak") && l.contains("Ready.")));
+    b.stop().await;
+
+    // An engine that dies of it is spared the next time, or it would never get to work.
+    b.control(json!({"speech": "die"}));
+    b.serve().await;
+    b.until("a start without it", |b| b.logged("start") == 4 && b.logged("voice duke") == 4).await;
+    b.control(json!({}));
+    assert_eq!(b.say_as_duke().await.bytes().await.unwrap().len(), 10_000);
+    assert_eq!(b.logged("start"), 4);
+}
+
+#[tokio::test]
 async fn the_model_is_chosen() {
     let engines = [("qwen", "aliases = ['tts-1']"), ("another", ""), ("short", "max_reference_seconds = 3.0")];
     let b = Bench::start(&engines, json!({})).await;
@@ -393,6 +433,109 @@ async fn the_model_is_chosen() {
     assert_eq!(b.logged("speak"), 2, "the voice's own model speaks it");
     let why = problem(ask(json!({"voice": "duke", "input": "x", "model": "short"})).await, 400).await;
     assert!(why.contains("it works with: qwen, another"), "{why}");
+}
+
+fn count(log: &[String], start: &str) -> usize {
+    log.iter().filter(|l| l.starts_with(start)).count()
+}
+
+#[tokio::test]
+async fn zonos_speaks_on_demand() {
+    let zonos = "device = 'cpu'\nidle_stop_seconds = 1";
+    let b = Bench::start(&[("qwen", ""), ("zonos", zonos)], json!({"load_ms": 300})).await;
+    b.loaded().await;
+    b.add_duke().await;
+    let models = b.json("/v1/models").await["data"].clone();
+    assert_eq!(
+        (&models[0]["id"], &models[1]["id"], &models[1]["loaded"]),
+        (&json!("qwen"), &json!("zonos"), &json!(false))
+    );
+    assert!(b.log_of("zonos").is_empty(), "it isn't started before somebody wants it");
+
+    // It needs no transcript, so this voice is only for it.
+    assert_eq!(b.add(json!({"name": "mary", "wav_b64": recording(40.0)})).await.status(), 200);
+    let voices = b.json("/v1/audio/voices").await["voices"].clone();
+    assert_eq!(voices[0]["models"], json!(["qwen", "zonos"]));
+    assert_eq!((&voices[1]["models"], &voices[1]["default_model"]), (&json!(["zonos"]), &json!("zonos")));
+
+    let ask = async |more: Value| {
+        let mut body = json!({"voice": "duke", "model": "zonos", "input": "Hello.", "response_format": "wav"});
+        body.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        b.say(body).send().await.unwrap()
+    };
+    let sound = ask(json!({"language": "English", "top_k": 5, "instructions": "x"})).await;
+    assert_eq!(sound.status(), 200);
+    let sound = syrinx::audio::read_wav(&sound.bytes().await.unwrap()).unwrap();
+    assert_eq!((sound.rate, sound.samples.len()), (24_000, 12_000));
+    // The tone it made at 44.1 kHz is still 1 kHz: 24 samples to a wave.
+    let up = sound.samples.windows(2).filter(|w| w[0] < 0 && w[1] >= 0).count();
+    assert!((499..=501).contains(&up), "{up}");
+    let said = b.log_of("zonos").into_iter().rfind(|l| l.starts_with("speak ")).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&said[6..]).unwrap(),
+        json!({"text": "Hello.", "language": "en_us", "topk": 5, "speaker_embedding_id": "spk_0", "speaker_mode": "embedding", "stream": true})
+    );
+
+    // Long text is spoken in parts, and heard as one.
+    let long = ask(json!({"input": "This is said in full. ".repeat(100)})).await;
+    let long = syrinx::audio::read_wav(&long.bytes().await.unwrap()).unwrap();
+    assert_eq!((long.samples.len(), count(&b.log_of("zonos"), "speak")), (36_000, 4));
+    assert!(problem(ask(json!({"seed": "x"})).await, 400).await.contains("seed: must be an integer"));
+    assert_eq!(count(&b.log_of("zonos"), "voice"), 1);
+
+    // Nobody wants it any more: it stops, and comes back for the next one.
+    let first = engine_process(&b.log_of("zonos"));
+    b.until("it stops", |_| !is_running(first)).await;
+    b.until_loaded("zonos", false).await;
+    assert_eq!(ask(json!({"voice": "mary"})).await.status(), 200);
+    assert_eq!(count(&b.log_of("zonos"), "start CPU"), 2);
+    assert_eq!(b.logged("start"), 1, "the other engine isn't touched");
+}
+
+#[tokio::test]
+async fn speech_isnt_stopped_for_being_long() {
+    let b = Bench::start(&[("zonos", "idle_stop_seconds = 1")], json!({"gap_ms": 200})).await;
+    b.add_duke().await;
+    let begun = Instant::now();
+    assert_eq!(
+        b.say(json!({"voice": "duke", "input": "x"})).send().await.unwrap().bytes().await.unwrap().len(),
+        24_000
+    );
+    assert!(begun.elapsed() > Duration::from_secs(2));
+    assert_eq!(count(&b.log_of("zonos"), "start GPU"), 1);
+}
+
+#[tokio::test]
+async fn memory_is_shared() {
+    let zonos = "keep_loaded = false\nmemory_gb = 0.001";
+    let engines = [("qwen", ""), ("zonos", zonos), ("zonos-big", "keep_loaded = false\nmemory_gb = 1000000.0")];
+    let b = Bench::start(&engines, json!({})).await;
+    b.loaded().await;
+    b.add_duke().await;
+    let ask = |model: &str| b.say(json!({"voice": "duke", "model": model, "input": "x"})).send();
+    assert_eq!(ask("zonos").await.unwrap().bytes().await.unwrap().len(), 24_000);
+
+    // Too big even without the other one, which is stopped to try. The one that is kept loaded stays.
+    let refused = ask("zonos-big").await.unwrap();
+    assert!(refused.headers().contains_key("retry-after"));
+    assert!(problem(refused, 503).await.contains("it needs 1000000.0 GB of memory"));
+    assert!(!is_running(engine_process(&b.log_of("zonos"))));
+    assert!(is_running(engine_process(&b.log())));
+    assert!(b.log_of("zonos-big").is_empty());
+    assert_eq!(ask("zonos").await.unwrap().status(), 200);
+
+    // One that is speaking isn't stopped.
+    std::fs::write(b.path("zonos.json"), json!({"gap_ms": 300}).to_string()).unwrap();
+    let mut sound = ask("zonos").await.unwrap().bytes_stream();
+    let mut size = sound.next().await.unwrap().unwrap().len();
+    sleep(Duration::from_secs(1)).await;
+    let (refused, rest) = tokio::join!(ask("zonos-big"), async {
+        while let Some(piece) = sound.next().await {
+            size += piece.unwrap().len();
+        }
+        size
+    });
+    assert_eq!((refused.unwrap().status().as_u16(), rest), (503, 24_000));
 }
 
 /// The program itself: keys, import and serving, and what it logs.

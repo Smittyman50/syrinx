@@ -2,18 +2,20 @@
 //! implements [`Adapter`], and a line in [`build`].
 
 mod qwentts;
+mod zonos3;
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::Path;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::stream::BoxStream;
 use serde_json::{Map, Value};
 use thiserror::Error;
 
+use crate::audio::Sound;
 use crate::config::EngineConfig;
 use crate::voices::{Prepared, Recording};
 
@@ -21,8 +23,16 @@ use crate::voices::{Prepared, Recording};
 pub fn build(config: &EngineConfig, base: &Path) -> Result<Box<dyn Adapter>> {
     match config.adapter.as_str() {
         "qwentts" => Ok(Box::new(qwentts::QwenTts::new(config, base)?)),
-        other => bail!("there is no adapter called {other:?}; there is: qwentts"),
+        "zonos3" => Ok(Box::new(zonos3::Zonos3::new(config, base)?)),
+        other => bail!("there is no adapter called {other:?}; there are: qwentts, zonos3"),
     }
+}
+
+/// A voice's recordings one after the other. Engines convert the sample rate themselves.
+fn one_sound(recordings: &[Recording]) -> Result<Sound> {
+    let rate = recordings.first().context("the voice has no recordings")?.sound.rate;
+    ensure!(recordings.iter().all(|r| r.sound.rate == rate), "the voice's recordings differ in sample rate");
+    Ok(Sound { rate, samples: recordings.iter().flat_map(|r| r.sound.samples.iter().copied()).collect() })
 }
 
 /// What an engine can do with a recording.
@@ -88,6 +98,11 @@ pub trait Adapter: Send + Sync {
 
     /// The arguments that make the engine listen on this port of 127.0.0.1.
     fn arguments(&self, port: u16, placement: Placement, instance: &str) -> Vec<OsString>;
+
+    /// Environment variables for the engine, besides the server's own.
+    fn environment(&self, _instance: &str) -> Vec<(OsString, OsString)> {
+        Vec::new()
+    }
 
     /// Whether the engine has loaded and can speak.
     async fn is_ready(&self, engine: &Endpoint) -> bool;

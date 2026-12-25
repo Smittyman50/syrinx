@@ -1,4 +1,4 @@
-//! WAV files in and out. Everything the server sends is 24 kHz, 16-bit, mono.
+//! WAV files in and out, and changing the sample rate. Everything the server sends is 24 kHz, 16-bit, mono.
 
 use anyhow::{Result, bail, ensure};
 
@@ -92,9 +92,106 @@ pub fn read_wav(data: &[u8]) -> Result<Sound> {
     bail!("the WAV file has no sound in it")
 }
 
+/// Turns a stream of samples into 16-bit samples at a lower rate, in pieces of any size.
+pub struct Resampler {
+    /// The rates divided by what they have in common: `up` samples come out for `down` that go in.
+    up: usize,
+    down: usize,
+    /// The filter for each of the `up` places an output sample can have between two input samples.
+    filters: Vec<Vec<f32>>,
+    /// Input that is still needed, starting `half` samples before the next output sample.
+    input: Vec<f32>,
+    phase: usize,
+    half: usize,
+}
+
+impl Resampler {
+    pub fn new(from: u32, to: u32) -> Resampler {
+        assert!(from > to && to > 0, "only made for lowering the rate");
+        let (mut a, mut b) = (from, to);
+        while b > 0 {
+            (a, b) = (b, a % b);
+        }
+        let (up, down) = ((to / a) as usize, (from / a) as usize);
+        // A windowed sinc that lets through 90% of what the new rate can carry, and 80 dB less of what
+        // would come back as a false tone.
+        let (highest, beta) = (f64::from(to) / f64::from(from) / 2.0, 7.857);
+        let cutoff = highest * 0.95;
+        let half = (72.0 / (2.285 * std::f64::consts::TAU * highest * 0.1) / 2.0).ceil() as usize;
+        let bessel = |x: f64| {
+            let (mut sum, mut term) = (1.0, 1.0);
+            for k in 1..40 {
+                term *= (x / 2.0 / f64::from(k)).powi(2);
+                sum += term;
+            }
+            sum
+        };
+        let filters = (0..up)
+            .map(|phase| {
+                let weights: Vec<f64> = (0..=2 * half)
+                    .map(|i| {
+                        let t = i as f64 - half as f64 - phase as f64 / up as f64;
+                        let x = std::f64::consts::TAU * cutoff * t;
+                        let sinc = if x.abs() < 1e-9 { 1.0 } else { x.sin() / x };
+                        let edge = (1.0 - (t / (half + 1) as f64).powi(2)).max(0.0);
+                        sinc * bessel(beta * edge.sqrt())
+                    })
+                    .collect();
+                let sum: f64 = weights.iter().sum();
+                weights.iter().map(|w| (w / sum) as f32).collect()
+            })
+            .collect();
+        Resampler { up, down, filters, input: vec![0.0; half], phase: 0, half }
+    }
+
+    /// The new samples that these make possible, little-endian.
+    pub fn push(&mut self, samples: &[f32]) -> Vec<u8> {
+        self.input.extend_from_slice(samples);
+        let (mut out, mut at) = (Vec::new(), 0);
+        while let Some(input) = self.input.get(at..at + 2 * self.half + 1) {
+            let sum: f32 = input.iter().zip(&self.filters[self.phase]).map(|(a, b)| a * b).sum();
+            out.extend_from_slice(&((sum * 32_768.0).round() as i16).to_le_bytes()); // `as` keeps it in range
+            self.phase += self.down;
+            at += self.phase / self.up;
+            self.phase %= self.up;
+        }
+        self.input.drain(..at.min(self.input.len()));
+        out
+    }
+
+    /// What is left at the end.
+    pub fn finish(&mut self) -> Vec<u8> {
+        self.push(&vec![0.0; self.half])
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tone(hertz: f32, piece: usize) -> Vec<f32> {
+        let wave = |i: i32| (f64::from(i) * f64::from(hertz) / 44_100.0 * std::f64::consts::TAU).sin() * 0.5;
+        let samples: Vec<f32> = (0..44_100).map(|i| wave(i) as f32).collect();
+        let mut resampler = Resampler::new(44_100, RATE);
+        let mut out: Vec<u8> = samples.chunks(piece).flat_map(|c| resampler.push(c)).collect();
+        out.extend(resampler.finish());
+        out.as_chunks().0.iter().map(|b| f32::from(i16::from_le_bytes(*b)) / 32_768.0).collect()
+    }
+
+    #[test]
+    fn a_lower_rate_sounds_the_same() {
+        let whole = tone(1_000.0, 44_100);
+        assert_eq!(whole.len(), 24_000);
+        assert_eq!(whole, tone(1_000.0, 7), "the size of the pieces makes no difference");
+        let peak = |s: &[f32]| s[1_000..23_000].iter().fold(0f32, |a, b| a.max(b.abs()));
+        for (i, s) in whole.iter().enumerate().skip(1_000).take(22_000) {
+            let expected = (i as f32 / 24.0 * std::f32::consts::TAU).sin() * 0.5;
+            assert!((s - expected).abs() < 0.002, "sample {i} is {s}, not {expected}");
+        }
+        assert!((peak(&tone(10_000.0, 512)) - 0.5).abs() < 0.01);
+        // 13 kHz doesn't fit in 24 kHz, and would come back as 11.
+        assert!(peak(&tone(13_000.0, 512)) < 0.0002);
+    }
 
     fn wav(kind: u16, channels: u16, bits: u16, body: &[u8]) -> Vec<u8> {
         let mut out = wav_file(body, 16_000);

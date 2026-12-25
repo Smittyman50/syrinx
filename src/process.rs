@@ -1,4 +1,5 @@
-//! Starting an engine so that it can't outlive the server, even when the server is killed.
+//! Starting an engine so that it can't outlive the server, even when the server is killed; and how much
+//! memory there is for one.
 
 use std::io;
 use std::process::Stdio;
@@ -37,6 +38,25 @@ pub fn spawn(mut command: Command) -> io::Result<(Child, Tie)> {
     #[cfg(not(windows))]
     let tie = Tie {};
     Ok((child, tie))
+}
+
+/// Memory that programs can still have, in bytes, where the system tells.
+pub fn free_memory() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+        let line = text.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?;
+        Some(line.trim().strip_suffix("kB")?.trim().parse::<u64>().ok()? * 1024)
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        status.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+        (unsafe { GlobalMemoryStatusEx(&raw mut status) } != 0).then_some(status.ullAvailPhys)
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    None
 }
 
 #[cfg(windows)]

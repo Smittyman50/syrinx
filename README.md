@@ -4,11 +4,18 @@ A self-hosted speech server. It runs text-to-speech engines behind one OpenAI-st
 
 The server is written in Rust and is the only part on the network. Each engine is a program of its own that listens on this machine only. Syrinx starts it, watches it, starts it again when it stops, and lets requests wait their turn.
 
-This is the first version: one or more engines of one kind, [qwentts.cpp](https://github.com/ServeurpersoCom/qwentts.cpp)'s `tts-server` with a Qwen3-TTS Base model. Engines are always loaded.
+It works with two engines:
+
+| Adapter | Engine | Needs for a voice |
+|---|---|---|
+| `qwentts` | [qwentts.cpp](https://github.com/ServeurpersoCom/qwentts.cpp)'s `tts-server` with a Qwen3-TTS Base model | up to 30 seconds and what is said in it |
+| `zonos3` | [ZONOS3-Mini](https://github.com/Zyphra/ZONOS3-Mini/tree/main/servers/ggml)'s `zonos3-server`, and ffmpeg | up to 60 seconds |
+
+A model is either kept loaded or loaded on demand. One that is kept loaded says a word in each voice when it starts, so that the first reply isn't slow. One that is loaded on demand is started by the first request, stops after ten minutes without one, and makes room when another needs its memory.
 
 ## Set it up
 
-You need the `syrinx` program, qwentts.cpp's `tts-server`, and two model files: a **base** talker and the tokenizer. Syrinx doesn't download engines or models.
+You need the `syrinx` program and at least one engine with its models. For `tts-server` those are a **base** talker and the tokenizer; for `zonos3-server`, `backbone-ptq.gguf`, `zac-keep2.gguf` and `spk-encoder.gguf`. Syrinx doesn't download engines or models.
 
 1. Copy [syrinx.example.toml](syrinx.example.toml) to `syrinx.toml` and put your paths in it. `syrinx check` says whether it's right.
 2. Make a key. It's shown only this once.
@@ -32,7 +39,7 @@ Syrinx speaks plain HTTP. For HTTPS, put a proxy such as Caddy or nginx in front
 syrinx voice import /path/to/voices
 ```
 
-This copies each `<name>.wav` with its text in `<name>.txt`, and leaves the folder as it is. It says which ones it couldn't import and why. A voice without a text needs one, because Qwen copies a voice from both.
+This copies each `<name>.wav` with its text in `<name>.txt`, and leaves the folder as it is. It says which ones it couldn't import and why. A voice without a text is for ZONOS only, because Qwen copies a voice from both.
 
 ## API
 
@@ -49,13 +56,18 @@ Send the key as `Authorization: Bearer <key>`. Errors are `{"error": {"message",
 
 **Speaking** takes `input` and `voice`, and optionally:
 
-- `model`: without it, the voice's default model speaks, or else the server's
+- `model`: without it, the voice's default model speaks, or else the server's, or else the first that can use the voice
 - `response_format`: `pcm` (24 kHz, 16-bit, mono, sent as it's made; the default) or `wav` (one file)
 - for Qwen: `language`, `instructions`, `seed`, `temperature`, `top_k`, `top_p`, `repetition_penalty`, `max_new_tokens`
+- for ZONOS: `language`, `seed`, `temperature`, `top_k`, `top_p`, `min_p`, `repetition_penalty`, `condition_values`, `condition_buckets`, `text_normalization`
+
+`language` can be a name such as `English` for both. ZONOS also takes codes such as `en_gb` or `nl`. A field that the model doesn't know is ignored.
+
+`GET /v1/models` lists the default model first, with `loaded` for each. A request for one that isn't loaded waits for it, 25 seconds at most, and then gets a 503.
 
 What goes wrong before the first sound is an error status. What goes wrong later cuts the connection. If the client hangs up, the engine stops.
 
-**Adding a voice** takes `name`, `ref_text` (what is said in the recording) and `wav_b64` (a WAV file, 30 seconds at most for Qwen). Optional are `default_model`, `person` (whose voice it is) and `agreed_on` (a date). Names are kept in lowercase. A name that exists is replaced.
+**Adding a voice** takes `name`, `wav_b64` (a WAV file) and `ref_text` (what is said in the recording). Without `ref_text`, or with a recording longer than 30 seconds, only ZONOS can use the voice. `models` in the list of voices says which can. Optional are `default_model`, `person` (whose voice it is) and `agreed_on` (a date). Names are kept in lowercase. A name that exists is replaced.
 
 ```
 curl -N http://localhost:8880/v1/audio/speech -H "Authorization: Bearer $KEY" \
@@ -65,7 +77,7 @@ curl -N http://localhost:8880/v1/audio/speech -H "Authorization: Bearer $KEY" \
 
 ## Keys and voices
 
-`syrinx key add | list | revoke` and `syrinx voice list | import | set | delete` count at once, also while the server runs. One exception: a voice deleted this way can't be used any more, but stays in the engine's memory until the engine restarts. Deleting it through the API clears that too.
+`syrinx key add | list | revoke` and `syrinx voice list | import | set | delete` count at once, also while the server runs. One exception: a voice deleted this way can't be used any more, but stays in the engine's memory until the engine restarts. Deleting it through the API clears that too, except from ZONOS, which can't forget a voice before it stops.
 
 Only hashes of the keys are kept, in `keys.json` next to the voices folder. A key may only `speak` unless you allow `manage-voices`.
 
@@ -77,7 +89,7 @@ Each voice is a folder with the original recording, its text, and the files prep
 cargo test
 ```
 
-The tests start a stand-in for `tts-server` ([examples/fake-tts-server.rs](examples/fake-tts-server.rs)), so they need no model and no GPU. On Windows, `sh scripts/check-release.sh` also tests the Linux build in WSL and puts both programs in `dist/`.
+The tests start a stand-in for the engines ([examples/fake-tts-server.rs](examples/fake-tts-server.rs)), so they need no model and no GPU. On Windows, `sh scripts/check-release.sh` also tests the Linux build in WSL and puts both programs in `dist/`.
 
 On Windows, Rust needs a linker: Microsoft's C++ Build Tools, or with the `x86_64-pc-windows-gnu` toolchain a complete MinGW-w64 such as `winget install BrechtSanders.WinLibs.POSIX.MSVCRT`.
 

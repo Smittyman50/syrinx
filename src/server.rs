@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 use crate::adapters;
 use crate::api::{self, App};
 use crate::config::Config;
-use crate::engine::Engine;
+use crate::engine::{Engine, Memory};
 use crate::keys::KeyStore;
 use crate::voices::Library;
 
@@ -20,16 +20,18 @@ use crate::voices::Library;
 const FINISH: Duration = Duration::from_secs(10);
 
 /// The engines in the config, the default one first.
-pub fn engines(config: &Config, base: &Path) -> Result<Vec<Engine>> {
+pub fn engines(config: &Config, base: &Path) -> Result<Vec<Arc<Engine>>> {
+    let memory = Arc::new(Memory::default());
     let mut engines = config
         .engines
         .iter()
         .map(|(id, c)| {
             let adapter = adapters::build(c, base).with_context(|| format!("in [engines.{id}]"))?;
-            Ok(Engine::new(id, c.clone(), adapter))
+            Ok(Arc::new(Engine::new(id, c.clone(), adapter, memory.clone())))
         })
         .collect::<Result<Vec<_>>>()?;
     engines.sort_by_key(|e| e.id != config.server.default_engine);
+    memory.share_between(&engines);
     Ok(engines)
 }
 
@@ -52,7 +54,7 @@ pub async fn run(config: Config, base: &Path, listener: TcpListener, stop: Cance
     for (name, why) in problems {
         tracing::warn!("the voice {name} can't be used: {why}");
     }
-    let engines: Vec<_> = engines(&config, base)?.into_iter().map(Arc::new).collect();
+    let engines = engines(&config, base)?;
 
     // Engines outlast `stop` a little, so that speech in progress can finish.
     let stop_engines = CancellationToken::new();

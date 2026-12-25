@@ -1,11 +1,16 @@
 //! One engine: started, watched and restarted here, with a queue in front of it.
+//!
+//! One that is loaded on demand is started by the first request, and stopped when nobody has used it
+//! for a while or when another engine needs its memory.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
+use futures_util::StreamExt;
+use serde_json::Map;
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::net::TcpListener;
 use tokio::process::{Child, Command};
@@ -13,7 +18,7 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
 use tokio::time::{Instant, sleep, timeout};
 use tokio_util::sync::CancellationToken;
 
-use crate::adapters::{Adapter, Endpoint, EngineError, Placement};
+use crate::adapters::{Adapter, Endpoint, EngineError, Placement, SpeechRequest};
 use crate::config::{Device, EngineConfig};
 use crate::fsutil::random_hex;
 use crate::process::{self, Tie};
@@ -24,6 +29,68 @@ use crate::voices::{Library, Prepared, Voice};
 const WAIT_FOR_START: Duration = Duration::from_secs(25);
 const CHECK_EVERY: Duration = Duration::from_secs(15);
 const MAX_PAUSE: Duration = Duration::from_secs(60);
+/// How long requests are refused after there was too little memory, before it is tried again.
+const MEMORY_PAUSE: Duration = Duration::from_secs(5);
+const IDLE_STOP: u64 = 600;
+const GB: f64 = 1e9;
+
+/// What engines have to agree on: who gets the memory.
+#[derive(Default)]
+pub struct Memory {
+    engines: OnceLock<Vec<Weak<Engine>>>,
+    /// Promised to engines that are starting, and don't use all of it yet.
+    promised: Mutex<u64>,
+}
+
+/// Memory for an engine that is starting. Dropped once it has loaded.
+struct Promise<'a> {
+    memory: &'a Memory,
+    bytes: u64,
+}
+
+impl Drop for Promise<'_> {
+    fn drop(&mut self) {
+        *self.memory.promised.lock().unwrap() -= self.bytes;
+    }
+}
+
+impl Memory {
+    pub fn share_between(&self, engines: &[Arc<Engine>]) {
+        let _ = self.engines.set(engines.iter().map(Arc::downgrade).collect());
+    }
+
+    /// Set memory aside, if there is enough. Otherwise say how much there is.
+    fn promise(&self, bytes: u64, must_fit: bool) -> Result<Promise<'_>, u64> {
+        let mut promised = self.promised.lock().unwrap();
+        let free = process::free_memory().map_or(u64::MAX, |f| f.saturating_sub(*promised));
+        if must_fit && free < bytes {
+            return Err(free);
+        }
+        *promised += bytes;
+        Ok(Promise { memory: self, bytes })
+    }
+
+    /// Set memory aside for an engine. For one that is loaded on demand there has to be enough, and
+    /// others like it that nobody is using are stopped for it, the longest unused first.
+    async fn make_room(&self, engine: &Engine) -> Result<Promise<'_>> {
+        let bytes = (engine.config.memory_gb.unwrap_or(0.0) * GB) as u64;
+        let must_fit = engine.config.on_demand();
+        let mut others: Vec<_> = self.engines.get().into_iter().flatten().filter_map(Weak::upgrade).collect();
+        others.retain(|e| e.id != engine.id && e.config.on_demand());
+        others.sort_by_key(|e| *e.used.lock().unwrap());
+        let mut others = others.into_iter();
+        loop {
+            let free = match self.promise(bytes, must_fit) {
+                Ok(promise) => return Ok(promise),
+                Err(free) => free,
+            };
+            let Some(other) = others.next() else {
+                bail!("it needs {:.1} GB of memory and {:.1} GB is free", bytes as f64 / GB, free as f64 / GB);
+            };
+            other.give_up_memory(&engine.id).await;
+        }
+    }
+}
 
 pub struct Engine {
     pub id: String,
@@ -32,10 +99,17 @@ pub struct Engine {
     state: watch::Sender<State>,
     slots: Arc<Semaphore>,
     waiting: AtomicUsize,
+    /// Set while a voice is warmed up. Still set at a start, it means the engine died of that.
+    warming: AtomicBool,
+    /// When a request last ended.
+    used: Arc<Mutex<Instant>>,
+    memory: Arc<Memory>,
 }
 
 #[derive(Clone)]
 enum State {
+    /// Not running until somebody wants it.
+    Stopped,
     Starting,
     Ready(Arc<Instance>),
     Failed(String),
@@ -47,6 +121,9 @@ pub struct Instance {
     /// The voices it has been given, with their revisions.
     loaded: tokio::sync::Mutex<HashMap<String, String>>,
     stuck: Notify,
+    /// Another engine needs its memory. All the slots come along, so nobody is using it.
+    given_up: Mutex<Option<OwnedSemaphorePermit>>,
+    give_up: Notify,
 }
 
 impl Instance {
@@ -59,7 +136,14 @@ impl Instance {
 /// The right to use the engine for one request. Dropping it lets the next one in.
 pub struct Lease {
     pub instance: Arc<Instance>,
+    used: Arc<Mutex<Instant>>,
     _slot: OwnedSemaphorePermit,
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        *self.used.lock().unwrap() = Instant::now(); // before the slot is free again
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -72,6 +156,13 @@ pub enum Unavailable {
     Failed(String),
 }
 
+/// Why a run of the engine's program ends.
+enum End {
+    Broken(String),
+    /// Nobody needs it now. Holds all the slots, so that no request begins while it is stopped.
+    Unused(&'static str, OwnedSemaphorePermit),
+}
+
 struct Running {
     child: Child,
     _tie: Tie,
@@ -79,13 +170,16 @@ struct Running {
 }
 
 impl Engine {
-    pub fn new(id: &str, config: EngineConfig, adapter: Box<dyn Adapter>) -> Engine {
+    pub fn new(id: &str, config: EngineConfig, adapter: Box<dyn Adapter>, memory: Arc<Memory>) -> Engine {
         Engine {
             id: id.to_owned(),
             adapter,
-            state: watch::Sender::new(State::Starting),
+            state: watch::Sender::new(if config.on_demand() { State::Stopped } else { State::Starting }),
             slots: Arc::new(Semaphore::new(config.slots)),
             waiting: AtomicUsize::new(0),
+            warming: AtomicBool::new(false),
+            used: Arc::new(Mutex::new(Instant::now())),
+            memory,
             config,
         }
     }
@@ -116,20 +210,53 @@ impl Engine {
         self.ready().await?;
         let slot = self.slots.clone().acquire_owned().await.expect("never closed");
         // It may have been restarted during the wait.
-        Ok(Lease { instance: self.ready().await?, _slot: slot })
+        Ok(Lease { instance: self.ready().await?, used: self.used.clone(), _slot: slot })
     }
 
     async fn ready(&self) -> Result<Arc<Instance>, Unavailable> {
         let mut state = self.state.subscribe();
-        let settled = timeout(WAIT_FOR_START, state.wait_for(|s| !matches!(s, State::Starting))).await;
-        match settled {
-            Ok(Ok(state)) => match &*state {
-                State::Ready(instance) => Ok(instance.clone()),
-                State::Failed(why) => Err(Unavailable::Failed(why.clone())),
-                State::Starting => unreachable!("waited for something else"),
-            },
-            _ => Err(Unavailable::Loading),
-        }
+        let settled = timeout(WAIT_FOR_START, async {
+            loop {
+                let now = state.borrow_and_update().clone();
+                match now {
+                    State::Ready(instance) => return Ok(instance),
+                    State::Failed(why) => return Err(Unavailable::Failed(why)),
+                    State::Stopped => self.wake(),
+                    State::Starting => {}
+                }
+                if state.changed().await.is_err() {
+                    return Err(Unavailable::Loading);
+                }
+            }
+        });
+        settled.await.unwrap_or(Err(Unavailable::Loading))
+    }
+
+    /// Have it started, if it's waiting for that.
+    fn wake(&self) {
+        self.state.send_if_modified(|s| {
+            let stopped = matches!(s, State::Stopped);
+            if stopped {
+                *s = State::Starting;
+            }
+            stopped
+        });
+    }
+
+    /// Every slot, if none is in use.
+    fn all_slots(&self) -> Option<OwnedSemaphorePermit> {
+        self.slots.clone().try_acquire_many_owned(self.config.slots as u32).ok()
+    }
+
+    /// Stop, if nobody is using it, because another engine needs the memory.
+    async fn give_up_memory(&self, to: &str) {
+        let Some(slots) = self.all_slots() else { return };
+        let mut state = self.state.subscribe();
+        let State::Ready(instance) = state.borrow_and_update().clone() else { return };
+        tracing::info!(engine = self.id, "makes room for {to}");
+        *instance.given_up.lock().unwrap() = Some(slots);
+        instance.give_up.notify_one();
+        let _ = timeout(Duration::from_secs(10), state.wait_for(|s| matches!(s, State::Stopped))).await;
     }
 
     /// Give the voice to the engine, unless it already has it.
@@ -160,25 +287,61 @@ impl Engine {
     pub async fn run(self: Arc<Self>, library: Arc<Library>, stop: CancellationToken) {
         let mut pause = Duration::from_secs(1);
         loop {
+            if self.config.on_demand() {
+                self.state.send_replace(State::Stopped);
+                let mut state = self.state.subscribe();
+                tokio::select! {
+                    _ = state.wait_for(|s| !matches!(s, State::Stopped)) => {}
+                    () = stop.cancelled() => return,
+                }
+            }
+            let room = tokio::select! {
+                room = self.memory.make_room(&self) => room,
+                () = stop.cancelled() => return,
+            };
+            let room = match room {
+                Ok(room) => room,
+                Err(e) => {
+                    tracing::warn!(engine = self.id, "not started: {e}");
+                    self.state.send_replace(State::Failed(e.to_string()));
+                    tokio::select! {
+                        () = sleep(MEMORY_PAUSE) => continue,
+                        () = stop.cancelled() => return,
+                    }
+                }
+            };
             let started = tokio::select! {
                 started = self.start() => started,
                 () = stop.cancelled() => return,
             };
+            drop(room);
             match started {
                 Ok(mut running) => {
                     let since = Instant::now();
+                    *self.used.lock().unwrap() = since;
                     self.state.send_replace(State::Ready(running.instance.clone()));
-                    let warm_up = tokio::spawn(self.clone().give_voices(library.clone()));
-                    let why = tokio::select! {
-                        why = self.watch(&mut running) => why,
-                        () = stop.cancelled() => String::new(),
+                    // One that was started by a request gets that voice first, and others as they are
+                    // asked for: warming them all up would only keep the request waiting.
+                    let warm_up =
+                        (!self.config.on_demand()).then(|| tokio::spawn(self.clone().give_voices(library.clone())));
+                    let end = tokio::select! {
+                        end = self.watch(&mut running) => Some(end),
+                        () = stop.cancelled() => None,
                     };
-                    warm_up.abort();
+                    if let Some(warm_up) = warm_up {
+                        warm_up.abort();
+                    }
                     self.state.send_replace(State::Starting);
                     let _ = running.child.kill().await;
-                    if stop.is_cancelled() {
-                        return;
-                    }
+                    let why = match end {
+                        None => return,
+                        Some(End::Broken(why)) => why,
+                        Some(End::Unused(why, _slots)) => {
+                            tracing::info!(engine = self.id, "stopped: {why}");
+                            pause = Duration::from_secs(1);
+                            continue;
+                        }
+                    };
                     tracing::error!(engine = self.id, "{why}; starting it again");
                     if since.elapsed() > MAX_PAUSE {
                         pause = Duration::from_secs(1);
@@ -218,7 +381,7 @@ impl Engine {
         let port = TcpListener::bind("127.0.0.1:0").await?.local_addr()?.port();
         let name = format!("syrinx-{}-{}", self.id, random_hex(8));
         let mut command = Command::new(&self.config.program);
-        command.args(self.adapter.arguments(port, placement, &name));
+        command.args(self.adapter.arguments(port, placement, &name)).envs(self.adapter.environment(&name));
         let begun = Instant::now();
         tracing::info!(engine = self.id, "starting {} ({placement:?})", self.config.program.display());
         let (mut child, tie) = process::spawn(command)
@@ -242,7 +405,13 @@ impl Engine {
             }
             if self.adapter.is_ready(&endpoint).await {
                 tracing::info!(engine = self.id, "ready after {:.1} s", begun.elapsed().as_secs_f64());
-                let instance = Arc::new(Instance { endpoint, loaded: Default::default(), stuck: Notify::new() });
+                let instance = Arc::new(Instance {
+                    endpoint,
+                    loaded: Default::default(),
+                    stuck: Notify::new(),
+                    given_up: Mutex::default(),
+                    give_up: Notify::new(),
+                });
                 return Ok(Running { child, _tie: tie, instance });
             }
             if begun.elapsed() > limit {
@@ -253,30 +422,65 @@ impl Engine {
         }
     }
 
-    /// Returns why the engine has to be started again.
-    async fn watch(&self, running: &mut Running) -> String {
+    /// Returns why the engine can't go on, or needn't.
+    async fn watch(&self, running: &mut Running) -> End {
         let mut missed = 0;
+        let unused = self.unused();
+        tokio::pin!(unused);
         loop {
             tokio::select! {
                 status = running.child.wait() => {
-                    return status.map_or("it stopped".into(), |s| format!("it stopped ({s})"));
+                    return End::Broken(status.map_or("it stopped".into(), |s| format!("it stopped ({s})")));
                 }
-                () = running.instance.stuck.notified() => return "it is stuck".into(),
+                () = running.instance.stuck.notified() => return End::Broken("it is stuck".into()),
+                () = running.instance.give_up.notified() => {
+                    if let Some(slots) = running.instance.given_up.lock().unwrap().take() {
+                        return End::Unused("its memory was needed", slots);
+                    }
+                }
+                slots = &mut unused => return End::Unused("nobody has used it for a while", slots),
                 () = sleep(CHECK_EVERY) => {
                     missed = if self.adapter.is_alive(&running.instance.endpoint).await { 0 } else { missed + 1 };
                     if missed == 3 {
-                        return "it no longer answers".into();
+                        return End::Broken("it no longer answers".into());
                     }
                 }
             }
         }
     }
 
-    /// Hand every voice to a fresh engine, so the first request doesn't have to wait for that. One at
-    /// a time, and each in turn with the requests that are waiting.
+    /// Returns when nobody has used the engine for long enough to stop it, with all its slots.
+    async fn unused(&self) -> OwnedSemaphorePermit {
+        if !self.config.on_demand() {
+            return std::future::pending().await;
+        }
+        let limit = Duration::from_secs(self.config.idle_stop_seconds.unwrap_or(IDLE_STOP));
+        loop {
+            let used = *self.used.lock().unwrap();
+            if used.elapsed() < limit {
+                sleep(limit - used.elapsed().min(limit)).await;
+                continue;
+            }
+            // Speech in progress holds a slot, and counts from when it ends.
+            if let Some(slots) = self.all_slots()
+                && self.used.lock().unwrap().elapsed() >= limit
+            {
+                return slots;
+            }
+            sleep(Duration::from_secs(1)).await;
+        }
+    }
+
+    /// Hand every voice to a fresh engine and have it say a word, so the first request doesn't have to
+    /// wait for that. One at a time, and each in turn with the requests that are waiting.
     async fn give_voices(self: Arc<Self>, library: Arc<Library>) {
         let listing = library.clone();
         let Ok(Ok((voices, _))) = tokio::task::spawn_blocking(move || listing.list()).await else { return };
+        let died = self.warming.swap(false, Ordering::Relaxed);
+        if died {
+            tracing::warn!(engine = self.id, "it stopped while warming up, so it goes without this time");
+        }
+        let begun = Instant::now();
         let mut given = 0;
         for voice in voices {
             if voice.unusable_by(&*self.adapter).is_some() {
@@ -288,13 +492,41 @@ impl Engine {
             let Ok(Some(voice)) = library.get(&name) else { continue };
             match self.clone().prepared(library.clone(), voice).await {
                 Ok(prepared) => match self.load_voice(&lease.instance, &name, &prepared).await {
-                    Ok(()) => given += 1,
+                    Ok(()) => {
+                        given += 1;
+                        if self.config.warm_up && !died {
+                            self.warm_up(&lease.instance, &name, &prepared).await;
+                        }
+                    }
                     Err(e) => tracing::warn!(engine = self.id, "it didn't take the voice {name}: {e}"),
                 },
                 Err(e) => tracing::warn!(engine = self.id, "can't prepare the voice {name}: {e:#}"),
             }
         }
-        tracing::info!(engine = self.id, "has {given} voices");
+        tracing::info!(engine = self.id, "has {given} voices, after {:.1} s", begun.elapsed().as_secs_f64());
+    }
+
+    async fn warm_up(&self, instance: &Instance, name: &str, prepared: &Prepared) {
+        self.warming.store(true, Ordering::Relaxed);
+        let limit = Duration::from_secs(self.config.stall_timeout_seconds);
+        let request = SpeechRequest { text: "Ready.", voice: name, prepared, options: &Map::new() };
+        let spoken = timeout(limit, async {
+            let mut sound = self.adapter.speak(&instance.endpoint, request).await?;
+            while let Some(piece) = sound.next().await {
+                piece?;
+            }
+            Ok::<_, EngineError>(())
+        });
+        match spoken.await {
+            Ok(Ok(())) => self.warming.store(false, Ordering::Relaxed),
+            Ok(Err(EngineError::Rejected(why))) => {
+                self.warming.store(false, Ordering::Relaxed);
+                tracing::warn!(engine = self.id, "couldn't warm up the voice {name}: {why}");
+            }
+            // Left as it is: if the engine is dying, the next start needs to know.
+            Ok(Err(e)) => tracing::warn!(engine = self.id, "couldn't warm up the voice {name}: {e}"),
+            Err(_) => instance.is_stuck(),
+        }
     }
 
     pub async fn prepared(self: Arc<Self>, library: Arc<Library>, voice: Voice) -> Result<Prepared> {

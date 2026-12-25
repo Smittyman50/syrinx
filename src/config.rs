@@ -42,8 +42,15 @@ pub struct EngineConfig {
     pub device: Device,
     #[serde(default = "one")]
     pub slots: usize,
+    /// Whether it is loaded all the time, or only when somebody wants it. See [`on_demand`](Self::on_demand).
+    pub keep_loaded: Option<bool>,
+    /// How long an engine that is loaded on demand may do nothing before it is stopped.
+    pub idle_stop_seconds: Option<u64>,
+    /// How much memory it takes. One that is loaded on demand then isn't started without that much.
+    pub memory_gb: Option<f64>,
+    /// Speak a word in each voice after a start. The first speech of an engine is slow.
     #[serde(default = "yes")]
-    pub keep_loaded: bool,
+    pub warm_up: bool,
     /// Other names clients may use for this model.
     #[serde(default)]
     pub aliases: Vec<String>,
@@ -90,6 +97,12 @@ fn default_stall() -> u64 {
     120
 }
 
+impl EngineConfig {
+    pub fn on_demand(&self) -> bool {
+        !self.keep_loaded.unwrap_or(self.idle_stop_seconds.is_none())
+    }
+}
+
 impl Config {
     pub fn load(path: &Path) -> Result<Config> {
         let text =
@@ -132,11 +145,15 @@ impl Config {
                 "engine name {id:?}: use lowercase letters, digits and . - _"
             );
             ensure!(engine.slots >= 1, "[engines.{id}] slots must be at least 1");
-            if !engine.keep_loaded {
-                bail!(
-                    "[engines.{id}] keep_loaded = false: loading an engine on demand isn't built yet, so it has to be true"
-                );
-            }
+            ensure!(
+                engine.on_demand() || engine.idle_stop_seconds.is_none(),
+                "[engines.{id}] has both keep_loaded = true and idle_stop_seconds; leave one out"
+            );
+            ensure!(engine.idle_stop_seconds != Some(0), "[engines.{id}] idle_stop_seconds must be at least 1");
+            ensure!(
+                engine.memory_gb.is_none_or(|m| m > 0.0 && m.is_finite()),
+                "[engines.{id}] memory_gb must be more than 0"
+            );
             for name in engine.aliases.iter().chain([id]) {
                 if let Some(other) = names.insert(name.to_lowercase(), id) {
                     bail!("the model name {name:?} is used by both {other} and {id}");
@@ -169,6 +186,11 @@ mod tests {
         assert!(c.server.require_keys);
         assert_eq!(c.server.voices_dir, Path::new("/etc/syrinx").join("data/voices"));
         assert_eq!(c.keys_file(), Path::new("/etc/syrinx").join("data/keys.json"));
+        assert!(!c.engines["qwen"].on_demand());
+        for more in ["keep_loaded = false", "idle_stop_seconds = 9"] {
+            let c = Config::parse(&format!("{SKETCH}\n{more}"), Path::new("/")).unwrap();
+            assert!(c.engines["qwen"].on_demand(), "{more}");
+        }
         assert_eq!(c.engines["qwen"].options["model"].as_str(), Some("a.gguf"));
     }
 
@@ -181,7 +203,7 @@ mod tests {
         };
         assert!(fails("default_engine = \"qwen\"", "default_engine = \"zonos\"").contains("zonos"));
         assert!(fails("voices_dir", "voice_dir").contains("voice_dir"));
-        assert!(fails("device = \"cpu\"", "keep_loaded = false").contains("isn't built yet"));
+        assert!(fails("device = \"cpu\"", "keep_loaded = true\nidle_stop_seconds = 9").contains("leave one out"));
         assert!(fails("device = \"cpu\"", "slots = 0").contains("slots"));
         assert!(fails("device = \"cpu\"", "aliases = [\"Qwen\"]").contains("used by both"));
     }
