@@ -19,6 +19,7 @@ use tokio::sync::Mutex;
 use tokio::time::{Instant, timeout};
 
 use crate::api::{ApiError, App, blocking, read_json};
+use crate::editor::{self, Saved};
 use crate::engine::Engine;
 use crate::keys::Permission;
 use crate::process;
@@ -29,6 +30,12 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/dashboard/style.css", get(|| file("text/css; charset=utf-8", include_str!("dashboard/style.css"))))
         .route("/dashboard/app.js", get(|| file("text/javascript; charset=utf-8", include_str!("dashboard/app.js"))))
         .route("/dashboard/data", get(data))
+        .route("/dashboard/logs", get(logs))
+        .route("/dashboard/requests", delete(clear_requests))
+        .route("/dashboard/requests/{id}", get(sent))
+        .route("/dashboard/config", get(config).put(save_config))
+        .route("/dashboard/config/check", post(check_config))
+        .route("/dashboard/restart", post(restart))
         .route("/dashboard/models/{id}/load", post(load))
         .route("/dashboard/models/{id}/unload", post(unload))
         .route("/dashboard/keys", get(keys).post(make_key))
@@ -63,7 +70,8 @@ async fn data(
 ) -> Result<Response, ApiError> {
     app.allow(&headers, Permission::ViewDashboard)?;
     let admin = app.key(&headers, Permission::Admin).is_ok();
-    let cards = app.gpus.look().await;
+    let host = &app.host;
+    let cards = host.gpus.look().await;
     let engines: Vec<Value> = app
         .engines
         .iter()
@@ -84,16 +92,25 @@ async fn data(
             })
         })
         .collect();
-    let requests = app.stats.since(since.map_or(0, |Query(s)| s.after));
+    let requests = host.stats.since(since.map_or(0, |Query(s)| s.after));
     let body = json!({
         "admin": admin,
         "version": env!("CARGO_PKG_VERSION"),
         "started": app.started,
         "now": jiff::Timestamp::now(),
+        "counting_since": host.stats.since,
         "memory": process::memory(),
+        "processor": {
+            "busy": host.processor.busy(),
+            "name": process::processor_name(),
+            "cores": std::thread::available_parallelism().ok(),
+        },
         "gpus": cards.cards,
         "engines": engines,
         "requests": requests,
+        "log": host.logs.summary(),
+        // The file has something that this run didn't start with.
+        "config_changed": host.file.read().is_ok_and(|text| editor::revision(&text) != app.config_revision),
     });
     Ok(([(header::CACHE_CONTROL, "no-store")], axum::Json(body)).into_response())
 }
@@ -200,12 +217,113 @@ async fn revoke_key(
     Ok(axum::Json(json!({"name": revoked.name, "status": "revoked"})).into_response())
 }
 
+async fn logs(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    since: Result<Query<Since>, QueryRejection>,
+) -> Result<Response, ApiError> {
+    app.allow(&headers, Permission::ViewDashboard)?;
+    let mut lines = app.host.logs.since(since.map_or(0, |Query(s)| s.after));
+    // What an engine prints isn't ours, so it can't be promised to be free of anything private.
+    if app.key(&headers, Permission::Admin).is_err() {
+        lines.retain(|l| l.level != "engine");
+    }
+    Ok(([(header::CACHE_CONTROL, "no-store")], axum::Json(json!({"lines": lines}))).into_response())
+}
+
+/// The text of a request and its settings, which only an `admin` gets to see.
+async fn sent(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<u64>) -> Result<Response, ApiError> {
+    app.key(&headers, Permission::Admin)?;
+    let Some(sent) = app.host.stats.sent(id) else {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "what this request sent isn't kept"));
+    };
+    Ok(([(header::CACHE_CONTROL, "no-store")], axum::Json(&*sent)).into_response())
+}
+
+async fn clear_requests(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Response, ApiError> {
+    let key = app.key(&headers, Permission::Admin)?.name;
+    app.host.stats.clear();
+    tracing::info!(key, "cleared the list of requests");
+    Ok(axum::Json(json!({"status": "cleared"})).into_response())
+}
+
+// --------------------------------------------------------------------- the config file
+
+const MAX_CONFIG: usize = 200_000;
+
+async fn config(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Response, ApiError> {
+    app.key(&headers, Permission::Admin)?;
+    let host = app.host.clone();
+    let shown = blocking("the config file can't be read", move || host.file.show()).await?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], axum::Json(shown)).into_response())
+}
+
+#[derive(Deserialize)]
+struct NewConfig {
+    text: String,
+    #[serde(default)]
+    revision: String,
+}
+
+/// Says what is wrong with a text, before it is saved.
+async fn check_config(State(app): State<Arc<App>>, headers: HeaderMap, body: Body) -> Result<Response, ApiError> {
+    app.key(&headers, Permission::Admin)?;
+    let new: NewConfig = read_json(body, MAX_CONFIG).await?;
+    let host = app.host.clone();
+    let wrong = blocking("the config file can't be read", move || {
+        let old = host.file.read()?;
+        Ok(host.file.check_change(&old, &new.text).err().map(|e| format!("{e:#}")))
+    });
+    Ok(axum::Json(json!({"problem": wrong.await?})).into_response())
+}
+
+async fn save_config(State(app): State<Arc<App>>, headers: HeaderMap, body: Body) -> Result<Response, ApiError> {
+    let key = app.key(&headers, Permission::Admin)?.name;
+    let new: NewConfig = read_json(body, MAX_CONFIG).await?;
+    let revision = editor::revision(&new.text);
+    let shared = app.clone();
+    let saved = blocking("the config file can't be saved", move || {
+        let _one_at_a_time = shared.host.saving.lock().unwrap();
+        shared.host.file.save(&new.text, &new.revision)
+    });
+    match saved.await? {
+        Saved::Done => {}
+        Saved::Wrong(why) => return Err(ApiError::bad(why)),
+        Saved::Outdated => {
+            return Err(ApiError::new(StatusCode::CONFLICT, "the file was changed by somebody else in the meantime"));
+        }
+    }
+    tracing::info!(key, "changed the config file; it counts after a restart");
+    Ok(axum::Json(json!({"revision": revision})).into_response())
+}
+
+/// Begin again with the config file as it is now. Speech in progress gets a little time to finish.
+async fn restart(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Response, ApiError> {
+    let key = app.key(&headers, Permission::Admin)?.name;
+    let host = app.host.clone();
+    let found = blocking("the config file can't be read", move || {
+        let text = host.file.read()?;
+        Ok(host.file.check(&text).map_err(|e| format!("{e:#}")))
+    });
+    let config = found.await?.map_err(|why| {
+        ApiError::new(StatusCode::CONFLICT, format!("Syrinx wouldn't start with this config file: {why}"))
+    })?;
+    // The page has to be opened at another port then.
+    let port = Some(config.server.listen).filter(|l| *l != app.config.listen).map(|l| l.port());
+    tracing::info!(key, "asked to start again");
+    app.again.cancel();
+    Ok((StatusCode::ACCEPTED, axum::Json(json!({"status": "restarting", "port": port}))).into_response())
+}
+
 // --------------------------------------------------------------------- NVIDIA cards
 
 const LOOK_EVERY: Duration = Duration::from_secs(5);
 /// On a machine without a card, or with a driver that doesn't answer.
 const LOOK_AGAIN: Duration = Duration::from_secs(300);
 const MB: u64 = 1 << 20;
+/// The name is last, because it could have a comma in it.
+const CARD: &str = "--query-gpu=utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit,\
+                    clocks.sm,clocks.mem,driver_version,name";
 
 /// What nvidia-smi says, asked only while somebody is looking.
 #[derive(Default)]
@@ -224,6 +342,15 @@ struct Card {
     busy_percent: Option<u64>,
     used: Option<u64>,
     total: Option<u64>,
+    /// Degrees Celsius.
+    temperature: Option<f64>,
+    /// Watts, and how many it may take.
+    power: Option<f64>,
+    power_limit: Option<f64>,
+    /// MHz.
+    clock: Option<f64>,
+    memory_clock: Option<f64>,
+    driver: Option<String>,
 }
 
 impl Gpus {
@@ -235,7 +362,7 @@ impl Gpus {
             return cards.clone();
         }
         let mut found = Cards::default();
-        if let Some(text) = ask("--query-gpu=name,utilization.gpu,memory.used,memory.total").await {
+        if let Some(text) = ask(CARD).await {
             found.cards = read_cards(&text);
         }
         if !found.cards.is_empty()
@@ -266,14 +393,29 @@ async fn ask(query: &str) -> Option<String> {
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// Lines like `NVIDIA GeForce RTX 4090, 12, 1024, 24564`. What a card doesn't tell is `[N/A]`.
+/// Lines like `12, 1024, 24564, 41, 25.31, 450.00, 210, 405, 620.70, NVIDIA GeForce RTX 4090`. What a card doesn't tell is `[N/A]`.
 fn read_cards(text: &str) -> Vec<Card> {
     let card = |line: &str| {
-        let mut parts = line.rsplitn(4, ',').map(str::trim);
-        let mut number = || parts.next()?.parse::<u64>().ok();
-        let (total, used, busy_percent) = (number(), number(), number());
+        let mut parts = line.splitn(10, ',').map(str::trim);
+        let mut number = || parts.next()?.parse::<f64>().ok();
+        let (busy, used, total) = (number(), number(), number());
+        let (temperature, power, power_limit) = (number(), number(), number());
+        let (clock, memory_clock) = (number(), number());
+        let driver = parts.next().filter(|d| !d.starts_with('[')).map(str::to_owned);
         let name = parts.next()?.to_owned();
-        Some(Card { name, busy_percent, used: used.map(|m| m * MB), total: total.map(|m| m * MB) })
+        let bytes = |megabytes: f64| megabytes as u64 * MB;
+        Some(Card {
+            name,
+            busy_percent: busy.map(|b| b as u64),
+            used: used.map(bytes),
+            total: total.map(bytes),
+            temperature,
+            power,
+            power_limit,
+            clock,
+            memory_clock,
+            driver,
+        })
     };
     text.lines().filter_map(card).collect()
 }
@@ -292,7 +434,10 @@ mod tests {
 
     #[test]
     fn nvidia_smi_is_read() {
-        let cards = read_cards("NVIDIA RTX A2000, 12, 1024, 6138\nOdd, one, [N/A], 5, 10\n\n");
+        let cards = read_cards(
+            "12, 1024, 6138, 41, 25.5, 70.00, 210, 405, 620.70, NVIDIA RTX A2000\n\
+[N/A], 5, 10, 30, [N/A], [N/A], [N/A], [N/A], [N/A], Odd, one\n\n",
+        );
         assert_eq!(
             cards,
             [
@@ -300,9 +445,26 @@ mod tests {
                     name: "NVIDIA RTX A2000".into(),
                     busy_percent: Some(12),
                     used: Some(1024 * MB),
-                    total: Some(6138 * MB)
+                    total: Some(6138 * MB),
+                    temperature: Some(41.0),
+                    power: Some(25.5),
+                    power_limit: Some(70.0),
+                    clock: Some(210.0),
+                    memory_clock: Some(405.0),
+                    driver: Some("620.70".into()),
                 },
-                Card { name: "Odd, one".into(), busy_percent: None, used: Some(5 * MB), total: Some(10 * MB) },
+                Card {
+                    name: "Odd, one".into(),
+                    busy_percent: None,
+                    used: Some(5 * MB),
+                    total: Some(10 * MB),
+                    temperature: Some(30.0),
+                    power: None,
+                    power_limit: None,
+                    clock: None,
+                    memory_clock: None,
+                    driver: None,
+                },
             ]
         );
         let used = read_used("12, 100\n13, [N/A]\n12, 50\n");

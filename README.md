@@ -84,18 +84,41 @@ Open the server's address in a browser, such as `http://localhost:8880/`, and gi
 syrinx key add "My browser" --allow admin
 ```
 
-**Requests** shows what is being spoken and what is waiting, and for the last 500 requests how long the first sound took, how fast sound was made and what went wrong. **Models** has a row for each model, with its state, its memory and its last problem. The menu at the top right says what is loaded on every page. Looking doesn't load a model. The history is kept in memory, so it's empty after a restart. The text to speak is never part of it.
+The **Console** has the speed, the time to the first sound and the length of the last requests, and below that:
+
+- **Requests**: what is being spoken, what is waiting, and what came before
+- **Stats**: the last request, the best ones, the totals, and charts over time
+- **Models**: a row for each, with its state, its memory and its last problem
+- **Hardware**: load, power, temperature and memory of NVIDIA cards (if `nvidia-smi` is there), and the processor and memory
+- **Logs**: the last 1000 lines, or only the warnings. What the engines print is there for an `admin` only
+
+The **Requests** page lists the last 500 requests. Choose one to see what was sent, how long each part took and what went wrong. `j` and `k` go through them, `/` filters, `1` to `3` change the tab and `c` copies. On the console `1` to `5` do.
+
+The menu at the top says what is loaded. Looking doesn't load a model. The history is only in memory, so it's empty after the program stops.
+
+**The text to speak** and settings in words, such as `instructions`, can only be seen with an `admin` key, one request at a time. They are never logged or written to a file, and are gone after any restart, also one from the dashboard, and after **Clear all**.
 
 An `admin` can also:
 
 - **load and unload models.** A model that is speaking can't be unloaded. One that was unloaded comes back with the next request for it, also when it's normally kept loaded, and then is kept loaded again.
 - **make and revoke keys.** A new key is shown once. The key you are using can't be revoked there.
+- **change the config file**, behind the gear.
 
-A key that may only `view-dashboard` sees the same without the buttons and the list of keys.
+A key that may only `view-dashboard` sees the rest without the buttons.
 
-The key stays in the browser tab until that is closed. It crosses the network with every update, so use HTTPS where others could listen in. With `require_keys = false` everyone can look at the dashboard, and nobody gets the buttons.
+The key stays in the browser tab until that is closed. It crosses the network with every update, and the texts you open do too, so use HTTPS where others could listen in. With `require_keys = false` everyone can look at the dashboard, and nobody gets the buttons or the texts.
 
-Speed is measured up to the last sound the client took. A client that takes it slowly makes it look lower. Memory on a graphics card is shown for NVIDIA cards, if `nvidia-smi` is there.
+### Changing the config file there
+
+The editor checks the text while you type, as a start would. Saving keeps the file from before as `syrinx.prev.toml`, and is refused if somebody else changed the file in the meantime. Changes count after a restart, for which there is a button: speech in progress gets 10 seconds to finish, and models load again. If Syrinx can't work with the new file, it goes on with the settings from before, and the log says why. The gear has a mark while the file differs from what runs.
+
+So that a stolen `admin` key can't run other programs on the machine or open the server to everyone, these can only be changed in the file itself: `adapter`, `program`, `extra_args`, `ffmpeg`, `voices_dir`, `keys_file`, `require_keys`, and the address in `listen`. The port can be changed; clients then need the new one. A new model can be added if it uses the adapter and program of one that is there. Model files have to come from the folders, or folders in them, that models in the file come from already.
+
+The service in [deploy/syrinx.service](deploy/syrinx.service) says what Syrinx needs to be allowed to change its config file. Without that, the dashboard only shows it.
+
+### Good to know
+
+Speed is measured up to the last sound the client took. A client that takes it slowly makes it look lower.
 
 Versions before the dashboard can't read a key file with `view-dashboard` or `admin` in it, and then refuse every key. Revoke such keys before going back to one.
 
@@ -127,6 +150,8 @@ On Windows, Rust needs a linker: Microsoft's C++ Build Tools, or with the `x86_6
 | `src/voices.rs` | the voice library and the import |
 | `src/keys.rs` | API keys |
 | `src/stats.rs` | what is remembered of each request |
+| `src/logs.rs` | the last lines of the log |
+| `src/editor.rs` | what may be changed in the config file from the dashboard |
 | `src/dashboard.rs`, `src/dashboard/` | the dashboard, and the page itself |
 
 ## License

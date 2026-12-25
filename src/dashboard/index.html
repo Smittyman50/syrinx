@@ -37,33 +37,160 @@
         <circle fill="none" stroke="#8fd0ff" stroke-width="9" cx="120" cy="120" r="114"/></svg>
       Syrinx
     </h1>
+    <span id="version"></span>
     <nav aria-label="Pages">
+      <a href="#/console">Console</a>
       <a href="#/requests">Requests<span id="running"></span></a>
-      <a href="#/models">Models</a>
-      <a href="#/keys" id="to-keys" hidden>Keys</a>
     </nav>
     <details id="control">
       <summary><span id="loaded" class="state"></span></summary>
       <ul id="menu" class="card"></ul>
     </details>
-    <button id="leave" type="button" hidden>Lock</button>
+    <a id="to-keys" class="tool" href="#/keys" title="API keys" aria-label="API keys" hidden><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><circle cx="8" cy="15" r="4.5"/><path d="M11.3 11.7 20 3M16 7l3 3"/></svg></a>
+    <button id="gear" class="tool" type="button" title="Settings" aria-label="Settings" hidden><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.2"/><path d="M12 2.8v3M12 18.2v3M21.2 12h-3M5.8 12h-3M18.5 5.5l-2.1 2.1M7.6 16.4l-2.1 2.1M18.5 18.5l-2.1-2.1M7.6 7.6 5.5 5.5"/><circle cx="12" cy="12" r="6.3"/></svg></button>
+    <button id="leave" class="tool" type="button" title="Lock" aria-label="Lock" hidden><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="9.5" rx="2"/><path d="M8 11V7.5a4 4 0 0 1 8 0V11"/></svg></button>
   </header>
   <p id="offline" class="notice" role="status" hidden></p>
+  <p id="notice" class="notice" role="status" hidden></p>
   <main>
-    <div id="page-models" hidden>
-      <h2>Models</h2>
-      <div class="card scroll">
+    <div id="page-console" hidden>
+    <div class="hero">
+      <figure>
+        <figcaption><h2>Speed <span id="fast-when">last request</span></h2></figcaption>
+        <p class="big"><b id="fast-big">–</b> <span>× real time</span></p>
+        <p id="fast-facts" class="facts"></p>
+        <div id="fast-plot" class="plot"></div>
+      </figure>
+      <figure>
+        <figcaption><h2>First sound <span id="soon-when">last request</span></h2></figcaption>
+        <p class="big"><b id="soon-big">–</b> <span>s</span></p>
+        <p id="soon-facts" class="facts"></p>
+        <div id="soon-plot" class="plot"></div>
+      </figure>
+      <figure>
+        <figcaption><h2>Sound <span id="long-when">last request</span></h2></figcaption>
+        <p class="big"><b id="long-big">–</b> <span>s</span></p>
+        <p id="long-facts" class="facts"></p>
+        <div id="long-plot" class="plot"></div>
+      </figure>
+    </div>
+    <nav class="tabs" aria-label="Console">
+      <a href="#/console/requests">Requests <span id="n-requests"></span></a>
+      <a href="#/console/stats">Stats</a>
+      <a href="#/console/models">Models <span id="n-models"></span></a>
+      <a href="#/console/hardware">Hardware <span id="n-hardware"></span></a>
+      <a href="#/console/logs">Logs <span id="n-logs"></span></a>
+      <span id="log-filter" class="choice" hidden>
+        <button type="button" aria-pressed="true" value="">All</button>
+        <button type="button" aria-pressed="false" value="warn">Warnings</button>
+      </span>
+    </nav>
+
+    <section id="tab-requests" aria-label="Requests" hidden>
+      <h2>Queue</h2>
+      <div id="now"></div>
+      <h2>Recent requests</h2>
+      <div class="scroll">
+        <table class="rows">
+          <thead><tr>
+            <th>Time</th><th>ID</th><th>Result</th><th>Model</th><th>Voice</th><th>Key</th>
+            <th class="n">Characters</th><th class="n">Wait</th><th class="n">First sound</th>
+            <th class="n">Sound</th><th class="n">Speed</th><th class="n">Took</th>
+          </tr></thead>
+          <tbody id="rows"></tbody>
+        </table>
+      </div>
+      <button id="more" type="button" hidden>Show more</button>
+    </section>
+
+    <section id="tab-stats" aria-label="Stats" hidden>
+      <div class="lists">
+        <div><h2>Last request</h2><dl id="last"></dl></div>
+        <div><h2>Best <span>of the requests kept</span></h2><dl id="best"></dl></div>
+        <div><h2>Totals <span id="counting"></span></h2><dl id="totals"></dl></div>
+      </div>
+      <h2>Over time</h2>
+      <div class="filters">
+        <label>Time
+          <select id="range">
+            <option value="900">Last 15 minutes</option>
+            <option value="3600">Last hour</option>
+            <option value="86400" selected>Last 24 hours</option>
+            <option value="0">Everything kept</option>
+          </select>
+        </label>
+        <label>Model <select id="model"><option value="">All models</option></select></label>
+        <span id="kept" class="quiet"></span>
+      </div>
+      <div id="tiles" class="tiles"></div>
+      <div id="legend" class="legend"></div>
+      <div class="grid charts">
+        <figure class="card">
+          <figcaption><b>Time to first sound</b><span>Seconds from the request, with any wait. Log scale</span></figcaption>
+          <div id="first" class="plot"></div>
+        </figure>
+        <figure class="card">
+          <figcaption><b>Speed</b><span>Seconds of sound made in each second. Below 1× it can't keep up with playback</span></figcaption>
+          <div id="speed" class="plot"></div>
+        </figure>
+        <figure class="card wide">
+          <figcaption><b>Requests</b><span id="bucket"></span></figcaption>
+          <div id="count" class="plot"></div>
+        </figure>
+      </div>
+    </section>
+
+    <section id="tab-models" aria-label="Models" hidden>
+      <div class="scroll">
         <table>
           <thead><tr>
             <th>Model</th><th>State</th><th>Runs on</th><th class="n">Memory</th><th class="n">Voices</th>
-            <th class="n">Waiting</th><th>Kept</th><th></th>
+            <th class="n">Slots</th><th class="n">Waiting</th><th>Kept</th><th></th>
           </tr></thead>
           <tbody id="models"></tbody>
         </table>
       </div>
-      <h2>Machine</h2>
-      <div id="machine" class="grid"></div>
-      <p id="about" class="quiet"></p>
+    </section>
+
+    <section id="tab-hardware" aria-label="Hardware" hidden>
+      <div class="hardware"><div id="cards"></div><div id="machine"></div></div>
+    </section>
+
+    <section id="tab-logs" aria-label="Logs" hidden>
+      <div id="log" tabindex="0" role="log" aria-label="Log"></div>
+    </section>
+    </div>
+
+    <div id="page-requests" hidden>
+      <div id="list">
+        <input id="find" type="search" placeholder="Filter by id, model, voice or key" aria-label="Filter" spellcheck="false" autocomplete="off">
+        <div class="bar">
+          <span id="which" class="choice">
+            <button type="button" aria-pressed="true" value="">All <span id="n-all"></span></button>
+            <button type="button" aria-pressed="false" value="active">Active</button>
+            <button type="button" aria-pressed="false" value="errors">Errors</button>
+          </span>
+          <button id="clear" type="button" hidden>Clear all</button>
+        </div>
+        <ul id="items"></ul>
+      </div>
+      <article id="detail" hidden>
+        <a id="back" href="#/requests">Back to the list</a>
+        <p id="what" class="mono"></p>
+        <div class="split">
+          <div>
+            <div class="tabs" role="tablist">
+              <button type="button" role="tab" value="read">Read</button>
+              <button type="button" role="tab" value="request">Request</button>
+              <button type="button" role="tab" value="timing">Timing</button>
+              <button id="copy-sent" type="button">Copy</button>
+            </div>
+            <div id="body" role="tabpanel"></div>
+          </div>
+          <dl id="facts"></dl>
+        </div>
+      </article>
+      <p id="none" class="quiet">No request to show.</p>
     </div>
 
     <div id="page-keys" hidden>
@@ -99,59 +226,22 @@
       </div>
     </section>
     </div>
-
-    <div id="page-requests" hidden>
-    <section aria-labelledby="now-title">
-      <h2 id="now-title">Now</h2>
-      <div id="now" class="card"></div>
-    </section>
-
-    <section aria-labelledby="history-title">
-      <h2 id="history-title">History</h2>
-      <div class="filters">
-        <label>Time
-          <select id="range">
-            <option value="900">Last 15 minutes</option>
-            <option value="3600">Last hour</option>
-            <option value="86400" selected>Last 24 hours</option>
-            <option value="0">Everything kept</option>
-          </select>
-        </label>
-        <label>Model <select id="model"><option value="">All models</option></select></label>
-        <span id="kept" class="quiet"></span>
-      </div>
-      <div id="tiles" class="tiles"></div>
-      <div id="legend" class="legend"></div>
-      <div class="grid charts">
-        <figure class="card">
-          <figcaption><b>Time to first sound</b><span>Seconds from the request, with any wait. Log scale</span></figcaption>
-          <div id="first" class="plot"></div>
-        </figure>
-        <figure class="card">
-          <figcaption><b>Speed</b><span>Seconds of sound made in each second. Below 1× it can't keep up with playback</span></figcaption>
-          <div id="speed" class="plot"></div>
-        </figure>
-        <figure class="card wide">
-          <figcaption><b>Requests</b><span id="bucket"></span></figcaption>
-          <div id="count" class="plot"></div>
-        </figure>
-      </div>
-      <div class="card scroll">
-        <table>
-          <caption>Recent requests</caption>
-          <thead><tr>
-            <th>Time</th><th>Result</th><th>Key</th><th>Voice</th><th>Model</th>
-            <th class="n">Characters</th><th class="n">Wait</th><th class="n">First sound</th>
-            <th class="n">Sound</th><th class="n">Speed</th>
-          </tr></thead>
-          <tbody id="rows"></tbody>
-        </table>
-        <button id="more" type="button" hidden>Show more</button>
-      </div>
-    </section>
-    </div>
   </main>
+  <footer><span id="newest"></span><span id="sums"></span></footer>
 </div>
+
+<dialog id="editor" aria-labelledby="file">
+  <div class="bar"><b id="file" class="mono"></b><button id="close" class="tool" type="button" aria-label="Close">✕</button></div>
+  <div class="code">
+    <pre id="lines" aria-hidden="true"></pre>
+    <div class="over"><pre id="paint" aria-hidden="true"></pre>
+    <textarea id="text" aria-label="The config file" wrap="off" spellcheck="false" autocomplete="off" autocapitalize="off"></textarea></div>
+  </div>
+  <p id="verdict" role="status"></p>
+  <details id="files"><summary>Model files you can use</summary><ul></ul></details>
+  <p class="quiet">Programs, extra arguments, folders, the address and who needs a key can only be changed in the file on the server itself.</p>
+  <div class="bar"><span></span><span><button id="save" type="button">Save</button> <button id="apply" type="button">Save and restart</button></span></div>
+</dialog>
 <div id="tip" role="status" hidden></div>
 </body>
 </html>

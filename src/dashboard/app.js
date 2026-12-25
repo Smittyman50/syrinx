@@ -15,8 +15,21 @@ let rows = ROWS;
 let timer = null;
 let asking = false;
 let heard = null;
-let drawn = 0;
+let drawn = null;       // what the charts were last drawn for
+let plotted = null;
 let admin = false;
+let latest = null;      // the last answer
+let chosen = null;      // the request in the address
+let shown = null;       // the one on the page
+let part = 'read';
+let logged = [];
+let reading = false;
+let restarting = false; // asked for on this page
+let outcome = false;    // it's back, and this page has yet to say how it went
+let checker = null;
+let checks = 0;
+const samples = new Map(); // of the hardware, since the page was opened
+const sent = new Map();    // the texts an admin looked at
 const known = new Map(); // what the page has for each model, kept so that a button stays put while it's pressed
 
 function make(tag, props = {}, ...inside) {
@@ -42,7 +55,7 @@ const none = '–';
 const plural = (n, one) => `${n.toLocaleString()} ${one}${n === 1 ? '' : 's'}`;
 const gb = (bytes) => bytes === null || bytes === undefined ? none
   : bytes < 1e8 ? `${(bytes / 1e6).toFixed(0)} MB` : `${(bytes / 1e9).toFixed(1)} GB`;
-const seconds = (ms) => ms === null || ms === undefined ? none
+const seconds = (ms) => ms === null || ms === undefined ? none : ms < 100 ? `${Math.round(ms)} ms`
   : ms < 9950 ? `${(ms / 1000).toFixed(2)} s` : `${(ms / 1000).toFixed(1)} s`;
 const times = (x) => x === null ? none : `${x.toFixed(2)}×`;
 
@@ -106,7 +119,11 @@ async function ask() {
       started = data.started;
       done = [];
       coloured = [];
+      sent.clear();
+      logged = [];
       if (restarted) {
+        outcome = restarting;
+        restarting = false;
         again = 0; // the numbers begin again, so ask for all of them
         return;
       }
@@ -117,7 +134,7 @@ async function ask() {
       lock(`The server can't be reached: ${e.message}`);
       return;
     }
-    $('offline').textContent = `The server can't be reached. This is how it was at ${clock(heard, true)}.`;
+    $('offline').textContent = restarting ? 'Syrinx is starting again.' : `The server can't be reached. This is how it was at ${clock(heard, true)}.`;
     $('offline').hidden = false;
   } finally {
     asking = false;
@@ -131,12 +148,20 @@ function lock(why) {
   started = heard = null;
   done = [];
   known.clear();
+  latest = drawn = plotted = chosen = null;
+  sent.clear();
+  logged = [];
+  samples.clear();
+  restarting = outcome = false;
+  for (const id of ['log', 'body', 'items', 'text', 'paint', 'rows']) $(id).replaceChildren();
+  $('text').value = '';
+  if ($('editor').open) $('editor').close();
   $('models').replaceChildren();
   $('menu').replaceChildren();
   $('control').open = false;
   admin = false;
   forget();
-  $('to-keys').hidden = true;
+  for (const id of ['to-keys', 'gear', 'clear']) $(id).hidden = true;
   $('key-rows').replaceChildren();
   $('page').hidden = true;
   $('tip').hidden = true;
@@ -162,23 +187,46 @@ document.addEventListener('visibilitychange', () => {
 
 // ---------------------------------------------------------------- pages
 
-const PAGES = ['requests', 'models', 'keys'];
+const PAGES = ['console', 'requests', 'keys'];
+const TABS = ['requests', 'stats', 'models', 'hardware', 'logs'];
 
 function turn() {
-  let page = location.hash.slice(2);
+  let [page, sub] = location.hash.slice(2).split('/');
   if (!PAGES.includes(page) || (page === 'keys' && !admin)) page = PAGES[0];
+  if (page === 'console' && !TABS.includes(sub)) sub = TABS[0];
   for (const p of PAGES) $(`page-${p}`).hidden = p !== page;
-  for (const a of document.querySelectorAll('nav a')) {
-    if (a.hash === `#/${page}`) a.setAttribute('aria-current', 'page');
+  for (const t of TABS) $(`tab-${t}`).hidden = t !== sub;
+  $('log-filter').hidden = sub !== 'logs';
+  for (const a of document.querySelectorAll('header a, a[href^="#/console/"]')) {
+    if (a.hash === `#/${page}` || a.hash === `#/${page}/${sub}`) a.setAttribute('aria-current', 'page');
     else a.removeAttribute('aria-current');
   }
+  chosen = page === 'requests' && Number(sub) || null;
+  document.title = page === 'requests' ? 'Syrinx requests' : 'Syrinx';
   $('tip').hidden = true;
   if ($('page').hidden) return;
   if (page === 'keys') listKeys();
   else forget(); // a new key isn't left lying around
+  render();
+}
+addEventListener('hashchange', () => {
+  $('notice').hidden = true;
+  turn();
+});
+
+// What is on the open page. The rest is filled in when it's opened.
+function render() {
+  if (!latest) return;
+  if (!$('page-console').hidden) {
+    hero();
+    if (!$('tab-requests').hidden) table();
+    if (!$('tab-stats').hidden) lists();
+    if (!$('tab-hardware').hidden) hardware(latest);
+    if (!$('tab-logs').hidden) readLog();
+  }
+  if (!$('page-requests').hidden) list();
   history();
 }
-addEventListener('hashchange', turn);
 
 // The menu closes like any other.
 document.addEventListener('click', (e) => {
@@ -201,7 +249,9 @@ function show(data) {
   $('key').value = '';
   $('offline').hidden = true;
   $('leave').hidden = !key;
-  $('about').textContent = `Syrinx ${data.version}, running for ${span((now - Date.parse(data.started)) / 1000)}`;
+  latest = data;
+  sample(data);
+  $('version').textContent = `v${data.version}`;
 
   const names = data.engines.map((e) => e.id);
   if (names.join() !== models.join()) {
@@ -211,7 +261,7 @@ function show(data) {
   }
   if (admin !== data.admin) {
     admin = data.admin;
-    $('to-keys').hidden = !admin;
+    for (const id of ['to-keys', 'gear', 'clear']) $(id).hidden = !admin;
     turn();
   }
   const kept = data.engines.map(model);
@@ -221,17 +271,24 @@ function show(data) {
   }
   control(data.engines);
   $('running').textContent = data.requests.active.length ? ` (${data.requests.active.length})` : '';
-  $('machine').replaceChildren(...machine(data));
   $('now').replaceChildren(...busy(data));
 
+  $('gear').classList.toggle('differs', data.config_changed);
+  $('gear').title = data.config_changed ? 'Settings (the file differs from what runs now)' : 'Settings';
+  if (outcome) {
+    outcome = false;
+    tell(data.config_changed ? "Syrinx started again, but the new settings didn't work, so it still uses the ones from before. The log says why."
+      : 'Syrinx started again with the settings in the file.');
+  }
+  bottom(data);
+
   const fresh = data.requests.recent;
-  done = done.concat(fresh).slice(-500);
+  done = done.concat(fresh).filter((r) => r.number >= data.requests.oldest);
   for (const r of fresh) {
     if (r.model && coloured.length < 3 && !coloured.includes(r.model)) coloured.push(r.model);
   }
-  // The charts move with the clock, but needn't be drawn again every time.
   if (first) turn();
-  else if (fresh.length || now - drawn > 30000) history();
+  else render();
 }
 
 const doing = (e) => ({
@@ -279,6 +336,7 @@ function model(e) {
     make('td', {}, place),
     make('td', { className: 'n' }, on ? gb(e.memory) : none, on && e.gpu_memory ? more(`${gb(e.gpu_memory)} on the GPU`) : null),
     make('td', { className: 'n' }, s.voices === null ? none : String(s.voices)),
+    make('td', { className: 'n' }, String(e.slots)),
     make('td', { className: 'n' }, String(s.waiting)),
     make('td', {}, e.on_demand ? 'While in use' : s.state === 'stopped' ? 'From the next request' : 'Always'),
   ];
@@ -304,37 +362,15 @@ function control(engines) {
   $('loaded').textContent = words.join(', ') || 'No model loaded';
 }
 
-function meter(name, used, total, more) {
-  const share = total ? used / total : 0;
-  const fill = make('div');
-  fill.style.width = `${(share * 100).toFixed(1)}%`;
-  const bar = make('div', {
-    className: `meter${share > 0.9 ? ' tight' : ''}`, role: 'meter', 'aria-label': name,
-    'aria-valuemin': 0, 'aria-valuemax': 100, 'aria-valuenow': Math.round(share * 100),
-  }, fill);
-  return make('div', { className: 'card' }, make('h3', {}, name), bar, make('span', { className: 'quiet' }, more));
-}
-
-function machine(data) {
-  const cards = [];
-  const m = data.memory;
-  if (m) cards.push(meter("The machine's memory", m.total - m.free, m.total, `${gb(m.free)} free of ${gb(m.total)}`));
-  for (const g of data.gpus) {
-    const work = g.busy_percent === null ? '' : `, ${g.busy_percent}% busy`;
-    if (g.total) cards.push(meter(g.name, g.used ?? 0, g.total, `${gb(g.used)} used of ${gb(g.total)}${work}`));
-  }
-  return cards;
-}
-
 function busy(data) {
   const active = data.requests.active;
-  if (!active.length) return [make('span', { className: 'quiet' }, 'Nothing is being spoken, and nothing is waiting.')];
+  if (!active.length) return [make('span', { className: 'quiet' }, 'Queue empty · nothing is being spoken')];
   const row = (r) => {
     const doing = r.first_sound_ms !== null ? state('●', 'good', 'Speaking')
       : r.waited_ms !== null ? state('◌', 'busy', 'Starting to speak') : state('…', '', 'Waiting');
     const age = (now - Date.parse(r.at)) / 1000;
     const cells = [doing, r.key, r.voice ?? none, r.model ?? none];
-    return make('tr', {}, ...cells.map((c) => make('td', {}, c)),
+    return opens(r, ...cells.map((c) => make('td', {}, c)),
       make('td', { className: 'n' }, r.chars.toLocaleString()),
       make('td', { className: 'n' }, span(Math.max(0, age))),
       make('td', { className: 'n' }, r.sound_seconds ? span(r.sound_seconds) : none));
@@ -342,7 +378,7 @@ function busy(data) {
   const head = ['Doing', 'Key', 'Voice', 'Model'].map((t) => make('th', {}, t))
     .concat(['Characters', 'Asked', 'Sound so far'].map((t) => make('th', { className: 'n' }, t)));
   return [make('div', { className: 'scroll' },
-    make('table', {}, make('thead', {}, make('tr', {}, ...head)), make('tbody', {}, ...active.map(row))))];
+    make('table', { className: 'rows' }, make('thead', {}, make('tr', {}, ...head)), make('tbody', {}, ...active.map(row))))];
 }
 
 // ---------------------------------------------------------------- buttons
@@ -430,24 +466,626 @@ $('make').addEventListener('submit', async (e) => {
   listKeys();
 });
 $('hide').addEventListener('click', forget);
-$('copy').addEventListener('click', async () => {
+async function copyText(text, button, field) {
   let copied = false;
   try {
-    await navigator.clipboard.writeText($('secret').value);
+    await navigator.clipboard.writeText(text);
     copied = true;
   } catch {
     // Browsers only offer the clipboard over HTTPS. This older way also works without.
-    $('secret').select();
+    const box = field ?? make('textarea', { value: text, className: 'away' });
+    if (!field) document.body.append(box);
+    box.select();
     copied = document.execCommand('copy');
+    if (!field) box.remove();
   }
-  $('copy').textContent = copied ? 'Copied' : 'Press Ctrl+C';
+  button.textContent = copied ? 'Copied' : 'Press Ctrl+C';
+}
+$('copy').addEventListener('click', () => copyText($('secret').value, $('copy'), $('secret')));
+
+// ---------------------------------------------------------------- the console
+
+const tell = (text) => {
+  $('notice').textContent = text;
+  $('notice').hidden = false;
+};
+const pairs = (list) => list.flatMap(([k, v, more]) => [make('dt', {}, k),
+  make('dd', {}, v, more ? make('span', {}, ` ${more}`) : null)]);
+const failed = (r) => r.end === 'failed' || r.end === 'refused';
+const latency = (r) => r.first_sound_ms === null ? null : r.first_sound_ms / 1000;
+const open = (r) => { location.hash = `#/requests/${r.id}`; };
+
+function hero() {
+  const speaking = latest.requests.active.filter((r) => speed(r) !== null);
+  const live = speaking[speaking.length - 1];
+  const spoke = done.filter((r) => speed(r) !== null);
+  const r = live ?? spoke[spoke.length - 1];
+  for (const id of ['fast', 'soon', 'long']) $(`${id}-when`).textContent = live ? 'now' : 'last request';
+  $('fast-big').textContent = r ? speed(r).toFixed(2) : none;
+  $('soon-big').textContent = r ? latency(r).toFixed(2) : none;
+  $('long-big').textContent = r ? r.sound_seconds.toFixed(1) : none;
+  const waiting = latest.requests.active.length - speaking.length;
+  $('fast-facts').textContent = r ? `${r.model} · ${r.voice} · ${speaking.length ? `${speaking.length} speaking` : 'idle'}${waiting ? ` · ${waiting} waiting` : ''}` : 'Nothing has been spoken yet';
+  $('soon-facts').textContent = r ? `of which ${seconds(r.waited_ms)} waiting for its turn` : '';
+  $('long-facts').textContent = r ? `from ${plural(r.chars, 'character')} · ${span(latest.requests.totals.sound_seconds)} in all` : '';
+
+  // Drawn again only for a new request, so that what the mouse points at stays.
+  const last = `${done.length ? done[done.length - 1].number : 0} ${done.length}`;
+  if (plotted === last) return;
+  plotted = last;
+  line($('fast-plot'), spoke.slice(-60), speed, times, 'Speed of the last requests', 1);
+  line($('soon-plot'), spoke.slice(-60), latency, (v) => `${v.toFixed(2)} s`, 'Time to first sound of the last requests');
+  pipes($('long-plot'), spoke.slice(-24));
+}
+
+const about = (r) => [`${r.model}, ${r.voice}`, `${clock(Date.parse(r.at), true)}, ${plural(r.chars, 'character')}`];
+
+// Point at a request, or go through them with the arrows; a click or Enter opens it.
+function pointing(svg, points, on, tellIt) {
+  let at = null;
+  const pick = (p) => {
+    at = p;
+    on(p);
+    if (!p) return untip();
+    const box = svg.getBoundingClientRect();
+    tip(box.left + p.x, box.top + p.y, tellIt(p), ...about(p.r));
+  };
+  svg.addEventListener('pointermove', (e) => {
+    const x = e.clientX - svg.getBoundingClientRect().left;
+    pick(points.reduce((a, b) => Math.abs(b.x - x) < Math.abs(a.x - x) ? b : a));
+  });
+  svg.addEventListener('pointerleave', () => pick(null));
+  svg.addEventListener('blur', () => pick(null));
+  svg.addEventListener('click', () => at && open(at.r));
+  svg.setAttribute('tabindex', '0');
+  svg.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && at) open(at.r);
+    const step = { ArrowLeft: -1, ArrowRight: 1 }[e.key];
+    if (!step) return;
+    e.preventDefault();
+    pick(points[Math.max(0, Math.min(points.length - 1, at ? points.indexOf(at) + step : points.length - 1))]);
+  });
+}
+
+// One point for each request, whatever time there was between them.
+function line(box, list, value, write, label, mark) {
+  if (!list.length) return box.replaceChildren();
+  const w = Math.max(200, box.clientWidth);
+  const h = box.clientHeight;
+  const top = niceSteps(Math.max(...list.map(value), mark ?? 0), 4).pop();
+  const y = (v) => h - 2 - v / top * (h - 24);
+  const step = (w - 12) / Math.max(1, list.length - 1);
+  const points = list.map((r, i) => ({ r, v: value(r), x: list.length === 1 ? w / 2 : 6 + i * step }));
+  for (const p of points) p.y = y(p.v);
+  const path = points.map((p, i) => `${i ? 'L' : 'M'}${p.x.toFixed(1)},${p.y.toFixed(1)}`).join('');
+  const svg = draw('svg', { viewBox: `0 0 ${w} ${h}`, role: 'group', 'aria-label': label });
+  svg.append(draw('text', { x: w - 2, y: 12, 'text-anchor': 'end' }, write(top)),
+    draw('line', { x1: 0, x2: w, y1: h - 2, y2: h - 2, class: 'base' }));
+  if (mark !== undefined) {
+    svg.append(draw('line', { x1: 0, x2: w, y1: y(mark), y2: y(mark), class: 'mark' }),
+      draw('text', { x: 2, y: y(mark) + 15, class: 'behind' }, 'real time'));
+  }
+  if (points.length > 1) {
+    svg.append(draw('path', { class: 'area', d: `${path}V${h - 2}H${points[0].x}Z` }), draw('path', { class: 'trace', d: path }));
+  }
+  const dot = draw('circle', { r: 5, class: 'spot' });
+  const rest = points[points.length - 1];
+  const place = (p) => { dot.setAttribute('cx', p.x); dot.setAttribute('cy', p.y); };
+  place(rest);
+  svg.append(dot);
+  pointing(svg, points, (p) => place(p ?? rest), (p) => write(p.v));
+  box.replaceChildren(svg);
+}
+
+// The syrinx: a pipe for each request, as long as the sound that came out of it.
+function pipes(box, list) {
+  if (!list.length) return box.replaceChildren();
+  const w = Math.max(200, box.clientWidth);
+  const h = box.clientHeight;
+  const most = Math.max(...list.map((r) => r.sound_seconds));
+  const step = Math.min(30, w / list.length);
+  const wide = step - 3;
+  const from = (w - step * list.length) / 2;
+  const svg = draw('svg', { viewBox: `0 0 ${w} ${h}`, role: 'group', 'aria-label': 'Sound made for the last requests' });
+  const points = list.map((r, i) => {
+    const long = Math.max(wide, r.sound_seconds / most * (h - 26));
+    const x = from + i * step + 1.5;
+    const round = wide / 2;
+    const pipe = draw('path', { class: 'pipe', d: `M${x},22V${22 + long - round}a${round},${round} 0 0 0 ${wide},0V22Z` });
+    svg.append(pipe);
+    return { r, pipe, x: x + wide / 2, y: 22 + long };
+  });
+  // What holds them together
+  svg.append(draw('rect', { class: 'band', x: from - 3, y: 32, width: step * list.length + 6, height: 5, rx: 2.5 }),
+    draw('text', { x: w - 2, y: 12, 'text-anchor': 'end' }, `longest ${most.toFixed(1)} s`));
+  pointing(svg, points, (p) => { for (const q of points) q.pipe.classList.toggle('on', q === p); }, (p) => `${p.r.sound_seconds.toFixed(1)} s of sound`);
+  box.replaceChildren(svg);
+}
+
+// A row that opens its request. The ID in it is a link, for the keyboard.
+function opens(r, ...cells) {
+  const row = make('tr', {}, ...cells);
+  row.addEventListener('click', (e) => { if (!e.target.closest('a') && !String(getSelection())) open(r); });
+  return row;
+}
+
+function table() {
+  const last = `${done.length ? done[done.length - 1].number : 0} ${done.length} ${rows}`;
+  if ($('rows').dataset.last === last && $('rows').children.length) return;
+  $('rows').dataset.last = last;
+  $('rows').replaceChildren(...done.slice(-rows).reverse().map((r) => opens(r,
+    make('td', {}, clock(Date.parse(r.at), true)), make('td', {}, make('a', { href: `#/requests/${r.id}` }, `r_${r.id}`)),
+    make('td', {}, state(...ENDS[r.end])),
+    make('td', {}, r.model ?? none), make('td', {}, r.voice ?? none), make('td', {}, r.key),
+    ...[r.chars.toLocaleString(), seconds(r.waited_ms), seconds(r.first_sound_ms),
+      r.sound_seconds ? `${r.sound_seconds.toFixed(1)} s` : none, times(speed(r)), seconds(r.took_ms)]
+      .map((v) => make('td', { className: 'n' }, v)))));
+  if (!done.length) $('rows').append(make('tr', {}, make('td', { colSpan: 12, className: 'quiet' }, 'No requests yet.')));
+  $('more').hidden = done.length <= rows;
+}
+
+function lists() {
+  const spoke = done.filter((r) => speed(r) !== null);
+  const r = spoke[spoke.length - 1];
+  const top = (value) => spoke.length ? spoke.reduce((a, b) => value(b) > value(a) ? b : a) : null;
+  const [fast, soon, long] = [top(speed), top((r) => -r.first_sound_ms), top((r) => r.sound_seconds)];
+  $('last').replaceChildren(...pairs([
+    ['Speed', times(r ? speed(r) : null)], ['First sound', seconds(r?.first_sound_ms)], ['Wait', seconds(r?.waited_ms)],
+    ['Sound', r ? span(r.sound_seconds) : none], ['Characters', r ? r.chars.toLocaleString() : none], ['Model', r?.model ?? none],
+  ]));
+  const by = (r) => r ? `${r.model}, r_${r.id}` : '';
+  $('best').replaceChildren(...pairs([
+    ['Speed', times(fast && speed(fast)), by(fast)], ['First sound', seconds(soon?.first_sound_ms), by(soon)],
+    ['Longest sound', long ? span(long.sound_seconds) : none, by(long)],
+  ]));
+  const t = latest.requests.totals;
+  $('counting').textContent = `since ${clock(Date.parse(latest.counting_since))}`;
+  $('totals').replaceChildren(...pairs([
+    ['Requests', t.requests.toLocaleString()], ['Sound', span(t.sound_seconds)], ['Characters', t.chars.toLocaleString()],
+    ['Mean speed', times(t.speaking_ms ? t.sound_seconds * 1000 / t.speaking_ms : null)],
+    ['Failed', t.failed.toLocaleString()], ['Refused', t.refused.toLocaleString()],
+  ]));
+}
+
+function bottom(data) {
+  const { last, warnings } = data.log;
+  $('newest').replaceChildren(...last ? [clock(Date.parse(last.at), true), make('span', {}, last.engine ?? 'syrinx'), last.text] : []);
+  $('newest').className = last && last.level !== 'info' ? 'warn' : '';
+  const t = data.requests.totals;
+  $('sums').textContent = `${plural(t.requests, 'request')} · ${span(t.sound_seconds)} of sound · ${plural(t.chars, 'character')}`;
+  $('n-requests').textContent = done.length + data.requests.recent.length || '';
+  $('n-models').textContent = data.engines.length;
+  $('n-hardware').textContent = data.gpus.length ? plural(data.gpus.length, 'GPU') : '';
+  $('n-logs').textContent = warnings ? `${warnings.toLocaleString()} warn` : '';
+}
+
+// ---------------------------------------------------------------- hardware
+
+// The page itself remembers how it was while it has been open.
+function sample(data) {
+  const add = (name, value) => {
+    if (value === null || value === undefined) return;
+    const list = samples.get(name) ?? samples.set(name, []).get(name);
+    list.push(value);
+    if (list.length > 150) list.shift();
+  };
+  add('cpu', data.processor.busy === null ? null : data.processor.busy * 100);
+  data.gpus.forEach((g, i) => {
+    add(`${i} Load`, g.busy_percent);
+    add(`${i} Power`, g.power);
+    add(`${i} Temp`, g.temperature);
+  });
+}
+
+function spark(key, name, unit, max, more) {
+  const list = samples.get(key) ?? [];
+  if (!list.length) return null;
+  const [w, h] = [300, 56];
+  const x = (i) => list.length < 2 ? 0 : i / (list.length - 1) * w;
+  const y = (v) => h - 1 - Math.min(1, v / max) * (h - 4);
+  const path = list.length < 2 ? `M0,${y(list[0])}H${w}` : list.map((v, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)},${y(v).toFixed(1)}`).join('');
+  const svg = draw('svg', { viewBox: `0 0 ${w} ${h}`, preserveAspectRatio: 'none', role: 'img',
+    'aria-label': `${name} from ${Math.min(...list).toFixed(0)} to ${Math.max(...list).toFixed(0)} ${unit}` });
+  svg.append(draw('path', { class: 'area', d: `${path}V${h}H0Z` }), draw('path', { class: 'trace', d: path }));
+  const mean = list.reduce((a, b) => a + b, 0) / list.length;
+  return make('div', { className: 'spark' }, make('div', { className: 'bar' },
+    make('span', {}, name, make('span', { className: 'mono' }, ` Avg ${mean.toFixed(0)} · Max ${Math.max(...list).toFixed(0)}`)),
+    make('b', { className: 'mono' }, list[list.length - 1].toFixed(0), make('span', {}, more ?? unit))), svg);
+}
+
+// A bar of parts, with their names below. What is free is the empty rest.
+function shares(name, total, parts, free) {
+  const look = (n, i) => `p${n === 'Other' ? 3 : Math.min(i, 2)}`;
+  const bar = make('div', { className: 'shares', role: 'img',
+    'aria-label': [...parts, ['Free', free]].map(([n, v]) => `${n} ${gb(v)}`).join(', ') });
+  parts.forEach(([n, v], i) => {
+    const part = make('i', { className: look(n, i) });
+    part.style.width = `${(v / total * 100).toFixed(2)}%`;
+    bar.append(part);
+  });
+  return make('div', { className: 'memory' },
+    make('div', { className: 'bar' }, make('h2', {}, name), make('span', { className: 'mono quiet' }, `${gb(total - free)} of ${gb(total)}`)), bar,
+    make('div', { className: 'names' }, ...parts.map(([n, v], i) => make('span', {}, make('i', { className: look(n, i) }), n, make('b', {}, gb(v)))),
+      make('span', {}, 'Free', make('b', {}, gb(free)))));
+}
+
+function hardware(data) {
+  const models = (field, used) => {
+    const parts = data.engines.filter((e) => e[field]).map((e) => [e.id, e[field]]);
+    // Memory that two programs share counts for both, so together they can seem to have more than is used.
+    const theirs = parts.reduce((a, p) => a + p[1], 0);
+    if (theirs > used) for (const p of parts) p[1] *= used / theirs;
+    return theirs < used ? [...parts, ['Other', used - theirs]] : parts;
+  };
+  const mhz = (v) => v === null ? none : `${v.toLocaleString()} MHz`;
+  $('cards').parentNode.classList.toggle('bare', !data.gpus.length);
+  $('cards').replaceChildren(...data.gpus.map((g, i) => make('section', {},
+    make('div', { className: 'bar' }, make('h3', {}, `GPU ${i} · ${g.name.replace(/^NVIDIA (GeForce )?/, '')}`)),
+    make('div', { className: 'sparks' }, spark(`${i} Load`, 'Load', '%', 100),
+      spark(`${i} Power`, 'Power', 'W', g.power_limit ?? 300, g.power_limit ? ` / ${g.power_limit.toFixed(0)} W` : ' W'), spark(`${i} Temp`, 'Temp', '°C', 100, ' °C')),
+    g.total ? shares('VRAM', g.total, data.gpus.length === 1 ? models('gpu_memory', g.used ?? 0) : [['Used', g.used ?? 0]], g.total - (g.used ?? 0)) : null,
+    make('dl', { className: 'small' }, ...[['Clock', mhz(g.clock)], ['Memory clock', mhz(g.memory_clock)], ['Driver', g.driver ?? none]]
+      .map((p) => make('div', {}, ...pairs([p])))))));
+  if (!data.gpus.length) $('cards').append(make('p', { className: 'quiet' }, 'No NVIDIA card was found. Syrinx asks nvidia-smi.'));
+  const m = data.memory;
+  const own = [['Processor cores', String(data.processor.cores ?? none)], ['Syrinx has run for', span((now - Date.parse(data.started)) / 1000)], ['Version', data.version]];
+  $('machine').replaceChildren(...[make('h2', {}, data.processor.name ?? 'Processor'), spark('cpu', 'Load', '%', 100),
+    m ? shares('Memory', m.total, models('memory', m.total - m.free), m.free) : null,
+    make('dl', { className: 'small' }, ...own.map((p) => make('div', {}, ...pairs([p]))))].filter(Boolean));
+}
+
+// ---------------------------------------------------------------- the log
+
+async function readLog() {
+  if (reading) return;
+  reading = true;
+  const from = started;
+  try {
+    const after = logged.length ? logged[logged.length - 1].number : 0;
+    const headers = key ? { Authorization: `Bearer ${key}` } : {};
+    const answer = await fetch(`/dashboard/logs?after=${after}`, { headers, signal: AbortSignal.timeout(10000) });
+    if (!answer.ok) return;
+    const { lines } = await answer.json();
+    if (from !== started) return; // it began again in the meantime
+    logged = logged.concat(lines).slice(-1000);
+    writeLog();
+  } catch {
+    // The notice at the top says that the server can't be reached.
+  } finally {
+    reading = false;
+  }
+}
+
+function writeLog() {
+  const box = $('log');
+  const only = $('log-filter').querySelector('[aria-pressed=true]').value;
+  const list = only ? logged.filter((l) => l.level === 'warn' || l.level === 'error') : logged;
+  const last = `${only} ${list.length ? list[list.length - 1].number : 0} ${list.length}`;
+  if (box.dataset.last === last && box.children.length) return;
+  box.dataset.last = last;
+  // It follows the newest line, unless somebody is reading further up.
+  const follows = box.scrollHeight - box.scrollTop - box.clientHeight < 30;
+  box.replaceChildren(...list.map((l) => make('div', { className: l.level },
+    make('time', {}, clock(Date.parse(l.at), true)), make('span', {}, l.engine ?? 'syrinx'), make('span', {}, l.text))));
+  if (!list.length) box.append(make('div', {}, only ? 'No warnings.' : 'Nothing yet.'));
+  if (follows) box.scrollTop = box.scrollHeight;
+}
+
+function choice(box, change) {
+  box.addEventListener('click', (e) => {
+    const button = e.target.closest('button');
+    if (!button) return;
+    for (const b of box.querySelectorAll('button')) b.setAttribute('aria-pressed', String(b === button));
+    change();
+  });
+}
+choice($('log-filter'), () => {
+  writeLog();
+  $('log').scrollTop = $('log').scrollHeight;
 });
+
+// ---------------------------------------------------------------- the requests page
+
+const narrow = matchMedia('(max-width: 800px)');
+
+function found() {
+  const words = $('find').value.trim().toLowerCase();
+  const which = $('which').querySelector('[aria-pressed=true]').value;
+  const all = [...latest.requests.active, ...done].sort((a, b) => b.id - a.id);
+  $('n-all').textContent = all.length;
+  return all.filter((r) => (which !== 'active' || !r.end) && (which !== 'errors' || failed(r))
+    && (!words || [`r_${r.id}`, r.model, r.voice, r.key, r.asked_for].some((t) => t?.toLowerCase().includes(words))));
+}
+const took = (r) => r.took_ms ?? now - Date.parse(r.at);
+const nowDoing = (r) => r.end ? ENDS[r.end] : r.first_sound_ms !== null ? ['●', 'good', 'Speaking']
+  : r.waited_ms !== null ? ['◌', 'busy', 'Starting to speak'] : ['…', '', 'Waiting'];
+
+function list() {
+  const items = found();
+  const all = [...latest.requests.active, ...done];
+  const r = all.find((r) => r.id === chosen) ?? (chosen || narrow.matches ? null : items[0]);
+  $('page-requests').classList.toggle('reading', Boolean(chosen));
+  const signs = items.map((i) => [i.id, i.end, i.end ? 0 : Math.round(took(i) / 1000), i === r].join()).join(' ');
+  if ($('items').dataset.last !== signs) {
+    $('items').dataset.last = signs;
+    const focused = $('items').contains(document.activeElement);
+    $('items').replaceChildren(...items.map((i) => make('li', {}, make('a', { href: `#/requests/${i.id}`, className: i === r ? 'on' : '' },
+      make('b', {}, i.voice ? `${i.voice} · ${i.model ?? 'no model'}` : 'no voice'), make('span', {}, seconds(Math.max(0, took(i)))),
+      make('span', {}, `${clock(Date.parse(i.at), true)}${speed(i) === null ? '' : ` · ${times(speed(i))}`}`),
+      !i.end || failed(i) || i.end === 'left' ? state(...nowDoing(i)) : make('span', {}, `r_${i.id}`)))));
+    if (focused) $('items').querySelector('.on')?.focus();
+  }
+  $('detail').hidden = !r;
+  $('none').hidden = Boolean(r) || (narrow.matches && !chosen && items.length > 0);
+  $('none').textContent = chosen ? `Request r_${chosen} isn't kept any more.` : 'No request to show.';
+  if (r) detail(r);
+}
+
+function detail(r) {
+  shown = r;
+  if (admin && !sent.has(r.id)) fetchSent(r);
+  const s = sent.get(r.id);
+  const sign = [r.id, r.end, r.end ? 0 : now, part, admin, Boolean(s), s?.why].join();
+  if ($('detail').dataset.last === sign) return;
+  $('detail').dataset.last = sign;
+  $('what').replaceChildren(make('b', {}, 'POST /v1/audio/speech'), ...[r.model ?? 'no model', clock(Date.parse(r.at), true)].map((t) => make('span', {}, t)), state(...nowDoing(r)));
+  for (const b of $('detail').querySelectorAll('[role=tab]')) b.setAttribute('aria-selected', String(b.value === part));
+  $('copy-sent').hidden = part === 'timing' || (part === 'read' && !s?.text);
+  $('copy-sent').textContent = 'Copy';
+  const problem = r.problem ? make('p', { className: 'notice' }, r.problem) : null;
+  const why = !admin ? 'Only an admin key can see the text.' : s ? s.why ?? null : 'Fetching the text.';
+  const body = {
+    read: () => [make('div', { className: 'message' }, make('h2', {}, 'Text'),
+      s?.text !== undefined ? make('p', { className: 'text' }, s.text) : make('p', { className: 'quiet' }, why))],
+    request: () => [make('pre', {}, asked(r))],
+    timing: () => [timing(r)],
+  }[part]();
+  $('body').replaceChildren(...[problem, ...body].filter(Boolean));
+  $('facts').replaceChildren(...pairs([
+    ['First sound', seconds(r.first_sound_ms)], ['Speed', times(speed(r)), speed(r) === null ? null : 'real time'], ['Wait', seconds(r.waited_ms)],
+    ['Sound', r.sound_seconds ? `${r.sound_seconds.toFixed(1)} s` : none], ['Characters', r.chars.toLocaleString()],
+    ['Wall clock', seconds(Math.max(0, took(r)))], ['Status', r.status ? String(r.status) : none], ['Format', r.format ?? none],
+    ['Voice', r.voice ?? none], ['Key', r.key], ['Request', `r_${r.id}`],
+  ]));
+}
+
+// The request as it came, with the text only for an admin.
+function asked(r) {
+  const s = sent.get(r.id);
+  return JSON.stringify({ model: r.asked_for ?? undefined, voice: r.voice ?? undefined, response_format: r.format ?? undefined,
+    ...(s?.settings ?? r.settings), input: s?.text ?? `${plural(r.chars, 'character')}, not shown` }, null, 2);
+}
+
+async function fetchSent(r) {
+  sent.set(r.id, null); // once is enough
+  try {
+    sent.set(r.id, await send('GET', `/dashboard/requests/${r.id}`));
+  } catch (e) {
+    if (r.end) sent.set(r.id, { why: `The text can't be shown: ${e.message}.` });
+    else sent.delete(r.id); // it may not have come in yet
+    return;
+  }
+  if (shown?.id === r.id && !$('page-requests').hidden) list();
+}
+
+function timing(r) {
+  const all = Math.max(1, took(r));
+  const wait = r.waited_ms ?? all;
+  const parts = [['Waiting for its turn', 0, wait]];
+  if (r.waited_ms !== null) parts.push(['Until the first sound', wait, r.first_sound_ms ?? all]);
+  if (r.first_sound_ms !== null) parts.push(['Speaking', r.first_sound_ms, Math.max(r.first_sound_ms, wait + (r.speaking_ms ?? 0))]);
+  return make('div', { className: 'timing' }, ...parts.map(([name, from, to], i) => {
+    const fill = make('i', { className: `p${i}` });
+    fill.style.left = `${Math.min(99.5, from / all * 100)}%`;
+    fill.style.width = `${Math.max(0.5, Math.min(100, to / all * 100) - from / all * 100)}%`;
+    return make('div', {}, make('span', {}, name), make('div', {}, fill), make('b', {}, seconds(Math.max(0, to - from))));
+  }), r.first_sound_ms === null ? '' : make('p', { className: 'quiet' }, 'A listener that takes the sound slowly makes speaking last longer.'));
+}
+
+$('detail').querySelector('.tabs').addEventListener('click', (e) => {
+  if (e.target.getAttribute('role') !== 'tab') return;
+  part = e.target.value;
+  detail(shown);
+});
+$('copy-sent').addEventListener('click', () => copyText(part === 'read' ? sent.get(shown.id)?.text ?? '' : asked(shown), $('copy-sent')));
+$('find').addEventListener('input', list);
+choice($('which'), list);
+$('clear').addEventListener('click', async () => {
+  try {
+    await send('DELETE', '/dashboard/requests');
+    done = [];
+    sent.clear();
+    location.hash = '#/requests';
+  } catch (e) {
+    tell(`The list wasn't cleared: ${e.message}`);
+  }
+  ask();
+});
+
+addEventListener('keydown', (e) => {
+  if (e.ctrlKey || e.metaKey || e.altKey || $('page').hidden || $('editor').open) return;
+  if (e.target.matches('input, select, textarea')) {
+    if (e.key === 'Escape' && e.target === $('find')) $('find').blur();
+    return;
+  }
+  const number = Number(e.key) - 1;
+  if (!$('page-console').hidden) {
+    if (TABS[number]) location.hash = `#/console/${TABS[number]}`;
+    return;
+  }
+  if ($('page-requests').hidden) return;
+  const tab = ['read', 'request', 'timing'][number];
+  const step = { j: 1, ArrowDown: 1, k: -1, ArrowUp: -1 }[e.key];
+  if (e.key === '/') {
+    e.preventDefault();
+    $('find').focus();
+  } else if (tab && shown) {
+    part = tab;
+    detail(shown);
+  } else if (e.key === 'c' && !$('copy-sent').hidden && !$('detail').hidden) {
+    $('copy-sent').click();
+  } else if (step) {
+    e.preventDefault();
+    const items = found();
+    const i = items.findIndex((r) => r.id === shown?.id);
+    const next = items[Math.max(0, Math.min(items.length - 1, i + step))];
+    if (!next) return;
+    open(next);
+    setTimeout(() => $('items').querySelector('.on')?.scrollIntoView({ block: 'nearest' }));
+  }
+});
+
+// ---------------------------------------------------------------- the config file
+
+const file = { text: '', revision: '', locked: null, problem: null, checking: 0, sure: false, busy: false };
+const dirty = () => $('text').value !== file.text;
+
+$('gear').addEventListener('click', async () => {
+  try {
+    const f = await send('GET', '/dashboard/config');
+    Object.assign(file, { text: f.text.replaceAll('\r\n', '\n'), revision: f.revision, locked: f.locked, problem: null, sure: false, busy: false });
+    $('file').textContent = f.path.split(/[\\/]/).pop();
+    $('file').title = f.path;
+    $('text').value = file.text;
+    $('text').readOnly = Boolean(f.locked);
+    $('files').hidden = !f.files.length;
+    $('files').querySelector('ul').replaceChildren(...f.files.map((p) => make('li', {}, p)));
+    $('editor').showModal();
+    $('text').setSelectionRange(0, 0);
+    $('text').focus();
+    $('text').scrollTo(0, 0);
+    edited();
+  } catch (e) {
+    tell(`The settings can't be opened: ${e.message}`);
+  }
+});
+
+function verdict(text, kind) {
+  const latestWord = text ?? (file.locked ? `${file.locked}. You can read it here.` : file.problem ? file.problem
+    : file.checking ? 'Checking.' : dirty() ? 'No mistakes found. It counts after a restart.'
+    : latest?.config_changed ? 'The file differs from what runs now. A restart makes it count.' : 'This is what runs now.');
+  $('verdict').textContent = latestWord;
+  $('verdict').className = kind ?? (file.problem || file.locked ? 'bad' : '');
+  const wrong = Boolean(file.problem || file.checking || file.locked);
+  $('save').disabled = file.busy || !dirty() || wrong;
+  $('apply').disabled = file.busy || (dirty() && wrong);
+  $('apply').textContent = dirty() ? 'Save and restart' : 'Restart';
+}
+
+const WORDS = /("(?:\\.|[^"\\])*"|'[^']*')|(#.*)|(^\s*\[.*?\]+)|([\w-]+)(?=\s*=)|\b(true|false|\d[\d_.]*)\b/g;
+
+function edited() {
+  file.sure = false;
+  const lines = $('text').value.split('\n');
+  const was = file.text.split('\n');
+  // From the first line that differs to the last one.
+  let top = 0;
+  while (top < lines.length && lines[top] === was[top]) top++;
+  let end = 0;
+  while (end < lines.length - top && end < was.length - top && lines[lines.length - 1 - end] === was[was.length - 1 - end]) end++;
+  $('lines').replaceChildren(...lines.map((_, i) => make('span', { className: i >= top && i < lines.length - end ? 'new' : '' }, `${i + 1}\n`)));
+  const painted = [];
+  for (const line of lines) {
+    let from = 0;
+    for (const m of line.matchAll(WORDS)) {
+      painted.push(line.slice(from, m.index), make('span', { className: ['', 'str', 'com', 'sec', 'key', 'num'][m.slice(1).findIndex(Boolean) + 1] }, m[0]));
+      from = m.index + m[0].length;
+    }
+    painted.push(`${line.slice(from)}\n`);
+  }
+  $('paint').replaceChildren(...painted);
+  scrolled();
+  clearTimeout(checker);
+  file.checking = 0;
+  file.problem = null;
+  if (dirty()) {
+    file.checking = ++checks;
+    checker = setTimeout(check, 400, checks);
+  }
+  verdict();
+}
+
+async function check(mine) {
+  let problem;
+  try {
+    ({ problem } = await send('POST', '/dashboard/config/check', { text: $('text').value }));
+  } catch (e) {
+    problem = `It can't be checked: ${e.message}`;
+  }
+  if (file.checking !== mine) return; // it was changed again
+  file.checking = 0;
+  file.problem = problem;
+  verdict();
+}
+
+function scrolled() {
+  const { scrollLeft, scrollTop } = $('text');
+  $('paint').style.transform = `translate(${-scrollLeft}px, ${-scrollTop}px)`;
+  $('lines').style.transform = `translateY(${-scrollTop}px)`;
+}
+$('text').addEventListener('input', edited);
+$('text').addEventListener('scroll', scrolled);
+
+async function save() {
+  const text = $('text').value;
+  const { revision } = await send('PUT', '/dashboard/config', { text, revision: file.revision });
+  Object.assign(file, { text, revision });
+  latest.config_changed = true;
+}
+
+async function during(work) {
+  file.busy = true;
+  verdict('One moment.');
+  let wrong = null;
+  try {
+    await work();
+  } catch (e) {
+    wrong = e.message;
+  }
+  file.busy = false;
+  if ($('editor').open) edited();
+  if (wrong) verdict(`That didn't work: ${wrong}`, 'bad');
+}
+
+$('save').addEventListener('click', () => during(async () => {
+  await save();
+  ask();
+}));
+$('apply').addEventListener('click', () => during(async () => {
+  if (dirty()) await save();
+  const { port } = await send('POST', '/dashboard/restart');
+  $('editor').close();
+  restarting = !port;
+  if (port) {
+    const there = Object.assign(new URL(location.origin), { port });
+    tell('Syrinx is moving to another port. Open it at ');
+    $('notice').append(make('a', { href: there.href }, there.href));
+  } else {
+    tell('Syrinx is starting again.');
+  }
+}));
+
+function close(e) {
+  if (dirty() && !file.sure) {
+    e.preventDefault();
+    verdict("Your changes aren't saved. Close it again to drop them.", 'bad');
+    file.sure = true;
+    return;
+  }
+  clearTimeout(checker);
+  $('editor').close();
+}
+$('close').addEventListener('click', close);
+$('editor').addEventListener('cancel', close);
 
 // ---------------------------------------------------------------- history
 
-function history() {
-  if ($('page-requests').hidden) return; // a chart needs to know its size
-  drawn = now;
+function history(always) {
+  // A chart needs to know its size. It moves with the clock, but needn't be drawn again every time.
+  const last = done.length ? done[done.length - 1].number : 0;
+  if ($('page-console').hidden || $('tab-stats').hidden) return drawn = null;
+  if (!always && drawn?.last === last && now - drawn.at < 30000) return;
+  drawn = { last, at: now };
   $('tip').hidden = true;
   const range = Number($('range').value) * 1000;
   const only = $('model').value;
@@ -456,7 +1094,7 @@ function history() {
   const from = Math.min(now - 60000, Math.max(Date.parse(started), range ? now - range : Math.min(...all.map((r) => r.t))));
   const list = all.filter((r) => r.t >= from && (!only || r.model === only));
 
-  $('kept').textContent = `The last 500 requests are kept until Syrinx restarts. There are ${done.length} now.`;
+  $('kept').textContent = `The last 500 requests are kept until the program stops. There are ${done.length} now.`;
   const count = (end) => list.filter((r) => r.end === end).length;
   const tiles = [
     ['Requests', list.length.toLocaleString()],
@@ -479,26 +1117,17 @@ function history() {
   scatter($('speed'), list, from, speed, { write: (v) => `${v}×`, tell: times, mark: 1, markName: 'real time' });
   bars($('count'), list, from);
 
-  const newest = list.slice().reverse();
-  $('rows').replaceChildren(...newest.slice(0, rows).map((r) => make('tr', {},
-    make('td', {}, clock(r.t, true)),
-    make('td', {}, state(...ENDS[r.end]), r.problem ? make('span', { className: 'why' }, r.problem) : null),
-    make('td', {}, r.key), make('td', {}, r.voice ?? none), make('td', {}, r.model ?? none),
-    ...[r.chars.toLocaleString(), seconds(r.waited_ms), seconds(r.first_sound_ms),
-      r.sound_seconds ? `${r.sound_seconds.toFixed(1)} s` : none, times(speed(r))]
-      .map((v) => make('td', { className: 'n' }, v)))));
-  if (!list.length) $('rows').append(make('tr', {}, make('td', { colSpan: 10, className: 'quiet' }, 'No requests in this time.')));
-  $('more').hidden = newest.length <= rows;
 }
 
-$('range').addEventListener('change', history);
-$('model').addEventListener('change', history);
-$('more').addEventListener('click', () => { rows += 100; history(); });
+$('range').addEventListener('change', () => history(true));
+$('model').addEventListener('change', () => history(true));
+$('more').addEventListener('click', () => { rows += 100; table(); });
 let width = innerWidth;
 addEventListener('resize', () => {
   if (innerWidth === width || $('page').hidden) return;
   width = innerWidth;
-  history();
+  drawn = plotted = null;
+  render();
 });
 
 // ---------------------------------------------------------------- charts

@@ -18,14 +18,16 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 use tokio::time::{Instant, timeout};
+use tokio_util::sync::CancellationToken;
 
 use crate::adapters::{EngineError, PcmStream, SpeechRequest};
 use crate::audio;
 use crate::config::ServerConfig;
-use crate::dashboard::{self, Gpus};
+use crate::dashboard;
 use crate::engine::{Engine, Lease, Unavailable};
 use crate::keys::{Key, KeyStore, Permission};
-use crate::stats::{End, Stats, Track};
+use crate::server::Host;
+use crate::stats::{self, End, Sent, Track};
 use crate::voices::{Library, NewVoice, Voice};
 
 pub struct App {
@@ -35,8 +37,11 @@ pub struct App {
     /// The default one first.
     pub engines: Vec<Arc<Engine>>,
     pub started: jiff::Timestamp,
-    pub stats: Arc<Stats>,
-    pub gpus: Gpus,
+    pub host: Arc<Host>,
+    /// What the config file was when this began. See [`crate::editor::revision`].
+    pub config_revision: String,
+    /// Ends this run, to begin another with the config file as it is then.
+    pub again: CancellationToken,
 }
 
 type Shared = State<Arc<App>>;
@@ -276,7 +281,7 @@ struct Speech {
 
 async fn speech(State(app): Shared, headers: HeaderMap, body: Body) -> Answer {
     let key = app.allow(&headers, Permission::Speak)?;
-    let track = app.stats.begin(&key);
+    let track = app.host.stats.begin(&key);
     let answer = speak(&app, key, &track, body).await;
     let status = answer.as_ref().map_or_else(|e| e.status, Response::status);
     track.note(|r| r.status = Some(status.as_u16()));
@@ -292,7 +297,12 @@ async fn speak(app: &Arc<App>, key: String, track: &Arc<Track>, body: Body) -> A
     let request: Speech = read_json(body, 1_000_000).await?;
     let text = request.input.trim();
     let chars = text.chars().count();
-    track.note(|r| r.chars = chars);
+    let cut = |s: &String| s.chars().take(64).collect();
+    track.note(|r| {
+        r.chars = chars;
+        r.asked_for = request.model.as_ref().map(cut);
+        r.settings = stats::settings(&request.options);
+    });
     if text.is_empty() {
         return Err(ApiError::bad("'input' has no text to speak"));
     }
@@ -307,6 +317,9 @@ async fn speak(app: &Arc<App>, key: String, track: &Arc<Track>, body: Body) -> A
         Some("wav") => true,
         Some(_) => return Err(ApiError::bad("'response_format' can be pcm or wav")),
     };
+    let sent = Arc::new(Sent { text: text.to_owned(), settings: request.options.clone() });
+    track.note(|r| r.sent = Some(sent));
+    track.note(|r| r.format = Some(if as_wav { "wav" } else { "pcm" }));
     if request.speed.is_some_and(|s| s != 1.0) {
         return Err(ApiError::bad("'speed' can only be 1"));
     }

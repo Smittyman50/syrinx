@@ -20,6 +20,9 @@ StateDirectoryMode=0700
 UMask=0077
 NoNewPrivileges=true
 ProtectSystem=strict
+# Lets an admin change the config file on the dashboard. Its folder has to be writable for Syrinx too:
+# chgrp syrinx /etc/syrinx && chmod 2770 /etc/syrinx. Without either, the dashboard only shows the file.
+ReadWritePaths=-/etc/syrinx
 ProtectHome=true
 PrivateTmp=true
 ProtectKernelTunables=true

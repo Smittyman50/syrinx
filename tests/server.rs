@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -9,9 +10,8 @@ use futures_util::StreamExt;
 use reqwest::{Client, RequestBuilder, Response};
 use serde_json::{Value, json};
 use syrinx::audio::Sound;
-use syrinx::config::Config;
 use syrinx::keys::{KeyStore, Permission};
-use tokio::net::TcpListener;
+use syrinx::server::{self, Host};
 use tokio::task::JoinHandle;
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
@@ -71,12 +71,12 @@ impl Bench {
     }
 
     async fn serve(&mut self) {
-        let config = Config::load(&self.path("syrinx.toml")).unwrap();
-        let listener = TcpListener::bind(config.server.listen).await.unwrap();
-        self.url = format!("http://{}", listener.local_addr().unwrap());
-        let (stop, base) = (CancellationToken::new(), self.dir.path().to_owned());
-        let until = stop.clone();
-        let task = tokio::spawn(async move { syrinx::server::run(config, &base, listener, until).await });
+        let host = Host::new(&self.path("syrinx.toml"), Arc::default()).unwrap();
+        let text = host.file.read().unwrap();
+        let begun = server::begin(&host, &text, None).await.unwrap();
+        self.url = format!("http://{}", begun.listener.local_addr().unwrap());
+        let stop = CancellationToken::new();
+        let task = tokio::spawn(server::serve_on(host, text, begun, stop.clone()));
         self.running = Some((stop, task));
     }
 
@@ -806,4 +806,119 @@ async fn from_the_command_line() {
         assert!(!log.contains(secret), "{secret:?} is in the log");
     }
     assert!(b.path("data/voices/duke/recordings/01.wav").exists());
+}
+
+/// The dashboard's calls that change something or show what is private, with their status and answer.
+async fn call(b: &Bench, method: &str, path: &str, key: &str, body: Value) -> (u16, Value) {
+    let url = format!("{}/dashboard/{path}", b.url);
+    let request = b.http.request(method.parse().unwrap(), url).bearer_auth(key);
+    let answer = request.json(&body).send().await.unwrap();
+    (answer.status().as_u16(), answer.json().await.unwrap_or_default())
+}
+
+#[tokio::test]
+async fn only_an_admin_sees_what_was_said() {
+    let b = Bench::start(&[("qwen", "")], json!({})).await;
+    let keys = KeyStore::open(&b.path("data/keys.json")).unwrap();
+    let admin = keys.add("admin", &[Permission::Admin]).unwrap();
+    let look = keys.add("look", &[Permission::ViewDashboard]).unwrap();
+    b.add_duke().await;
+    let said = json!({"voice": "duke", "input": "Meet me at noon.", "instructions": "whisper it", "seed": 7});
+    b.say(said).send().await.unwrap().bytes().await.unwrap();
+
+    let (_, data) = call(&b, "GET", "data", &admin, json!({})).await;
+    let request = &data["requests"]["recent"][0];
+    assert_eq!((&request["settings"]["seed"], &request["format"]), (&json!(7), &json!("pcm")));
+    let path = format!("requests/{}", request["id"]);
+    let (status, sent) = call(&b, "GET", &path, &admin, json!({})).await;
+    assert_eq!((status, &sent["text"]), (200, &json!("Meet me at noon.")));
+    assert_eq!(sent["settings"]["instructions"], "whisper it");
+    for key in [&look, &b.all, &b.speak] {
+        assert_eq!(call(&b, "GET", &path, key, json!({})).await.0, 403);
+        assert_eq!(call(&b, "DELETE", "requests", key, json!({})).await.0, 403);
+    }
+    // It's nowhere else.
+    for path in ["data", "logs"] {
+        for key in [&look, &admin] {
+            let (status, all) = call(&b, "GET", path, key, json!({})).await;
+            let all = all.to_string();
+            assert!(status == 200 && !all.contains("noon") && !all.contains("whisper"), "{path}: {all}");
+        }
+    }
+    assert_eq!(call(&b, "DELETE", "requests", &admin, json!({})).await.0, 200);
+    assert_eq!(call(&b, "GET", &path, &admin, json!({})).await.0, 404);
+    let (_, data) = call(&b, "GET", "data", &admin, json!({})).await;
+    assert_eq!((&data["requests"]["oldest"], &data["requests"]["totals"]["requests"]), (&json!(2), &json!(1)));
+}
+
+#[tokio::test]
+async fn the_config_is_changed_on_the_dashboard() {
+    let mut b = Bench::start(&[("qwen", "")], json!({})).await;
+    let keys = KeyStore::open(&b.path("data/keys.json")).unwrap();
+    let admin = keys.add("admin", &[Permission::Admin]).unwrap();
+    let look = keys.add("look", &[Permission::ViewDashboard]).unwrap();
+    for (method, path) in [("GET", "config"), ("PUT", "config"), ("POST", "config/check"), ("POST", "restart")] {
+        assert_eq!(call(&b, method, path, &look, json!({"text": ""})).await.0, 403, "{path}");
+        assert_eq!(call(&b, method, path, "wrong", json!({"text": ""})).await.0, 401, "{path}");
+    }
+    b.add_duke().await;
+    b.say_as_duke().await.bytes().await.unwrap();
+
+    let (_, shown) = call(&b, "GET", "config", &admin, json!({})).await;
+    let (old, revision) = (shown["text"].as_str().unwrap(), &shown["revision"]);
+    assert_eq!(shown["locked"], Value::Null);
+    let new = format!("{old}aliases = ['tts-1']\nslots = 3\n");
+    // `codec` is a file that isn't there, as only what changes is looked at.
+    let program = old.lines().find(|l| l.starts_with("program")).unwrap();
+    let evil = old.replace(program, &format!("program = '{}'", self::program().display()));
+    let (_, wrong) = call(&b, "POST", "config/check", &admin, json!({"text": evil})).await;
+    assert!(wrong["problem"].as_str().unwrap().contains("on the server itself"), "{wrong}");
+    let (status, _) = call(&b, "PUT", "config", &admin, json!({"text": evil, "revision": revision})).await;
+    assert_eq!((status, std::fs::read_to_string(b.path("syrinx.toml")).unwrap().as_str()), (400, old));
+    let (_, right) = call(&b, "POST", "config/check", &admin, json!({"text": new})).await;
+    assert_eq!(right["problem"], Value::Null);
+
+    let save = |text: String| json!({"text": text, "revision": revision});
+    assert_eq!(call(&b, "PUT", "config", &admin, save(new.clone())).await.0, 200);
+    assert_eq!(call(&b, "PUT", "config", &admin, save(new)).await.0, 409);
+    let (_, before) = call(&b, "GET", "data", &admin, json!({})).await;
+    assert_eq!((&before["config_changed"], &before["engines"][0]["slots"]), (&json!(true), &json!(1)));
+
+    assert_eq!(call(&b, "POST", "restart", &admin, json!({})).await.0, 202);
+    let after = again(&b, &admin, &before).await;
+    assert_eq!((&after["config_changed"], &after["engines"][0]["slots"]), (&json!(false), &json!(3)));
+    // The numbers outlast it, but the text doesn't.
+    assert_eq!(after["requests"]["recent"].as_array().unwrap().len(), 1);
+    assert_eq!(call(&b, "GET", "requests/1", &admin, json!({})).await.0, 404);
+    let speech = b.say(json!({"model": "tts-1", "voice": "duke", "input": "Hello."})).send().await.unwrap();
+    assert_eq!(speech.status(), 200);
+
+    // A file that can't work isn't tried, and one that turns out not to work is left for the old one.
+    let good = std::fs::read_to_string(b.path("syrinx.toml")).unwrap();
+    std::fs::write(b.path("syrinx.toml"), "nonsense").unwrap();
+    assert_eq!(call(&b, "POST", "restart", &admin, json!({})).await.0, 409);
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let taken = good.replace("127.0.0.1:0", &taken.local_addr().map(|a| (a, taken)).unwrap().0.to_string());
+    let blocker = taken.lines().find_map(|l| l.strip_prefix("listen = '")?.strip_suffix('\'')).unwrap().to_owned();
+    let _taken = std::net::TcpListener::bind(blocker).unwrap();
+    std::fs::write(b.path("syrinx.toml"), taken).unwrap();
+    assert_eq!(call(&b, "POST", "restart", &admin, json!({})).await.0, 202);
+    let still = again(&b, &admin, &after).await;
+    assert_eq!((&still["config_changed"], &still["engines"][0]["slots"]), (&json!(true), &json!(3)));
+    b.stop().await;
+}
+
+/// Wait until the server has started again.
+async fn again(b: &Bench, key: &str, before: &Value) -> Value {
+    let begun = Instant::now();
+    loop {
+        assert!(begun.elapsed() < Duration::from_secs(20), "it never started again");
+        sleep(Duration::from_millis(50)).await;
+        let url = format!("{}/dashboard/data", b.url);
+        let Ok(answer) = b.http.get(url).bearer_auth(key).send().await else { continue };
+        let Ok(data) = answer.json::<Value>().await else { continue };
+        if data["started"] != before["started"] {
+            return data;
+        }
+    }
 }

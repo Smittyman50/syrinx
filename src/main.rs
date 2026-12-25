@@ -1,6 +1,7 @@
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
@@ -8,10 +9,13 @@ use jiff::civil::Date;
 use syrinx::adapters::Adapter;
 use syrinx::config::Config;
 use syrinx::keys::{KeyStore, Permission};
-use syrinx::server;
+use syrinx::logs::{Keep, Logs};
+use syrinx::server::{self, Host};
 use syrinx::voices::{self, Imported, Library};
 use tokio_util::sync::CancellationToken;
-use tracing_subscriber::EnvFilter;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
+use tracing_subscriber::{EnvFilter, Layer};
 
 /// A speech server that runs text-to-speech engines behind one OpenAI-style API
 #[derive(Parser)]
@@ -101,15 +105,19 @@ fn run(cli: Cli) -> Result<ExitCode> {
     match cli.command {
         Command::Serve => {
             let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-            tracing_subscriber::fmt()
-                .with_env_filter(filter)
+            let written = tracing_subscriber::fmt::layer()
                 .with_target(false)
                 .with_ansi(std::io::stdout().is_terminal())
-                .init();
+                .with_filter(filter);
+            // The dashboard also has what the engines print.
+            let logs = Arc::new(Logs::default());
+            let kept = Keep(logs.clone()).with_filter(EnvFilter::new("info,syrinx=debug"));
+            tracing_subscriber::registry().with(written).with(kept).init();
+            let host = Host::new(&cli.config, logs)?;
             tokio::runtime::Runtime::new()?.block_on(async {
                 let stop = CancellationToken::new();
                 tokio::spawn(stop_on_signal(stop.clone()));
-                server::serve(config, base, stop).await
+                server::serve(host, stop).await
             })?;
         }
         Command::Check => {

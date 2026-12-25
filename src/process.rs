@@ -79,6 +79,90 @@ pub fn memory() -> Option<Memory> {
     None
 }
 
+/// How busy the processor is, measured between one look and the next.
+#[derive(Default)]
+pub struct Processor(std::sync::Mutex<Option<Look>>);
+
+struct Look {
+    at: std::time::Instant,
+    times: [u64; 2],
+    busy: Option<f64>,
+}
+
+impl Processor {
+    /// From 0 to 1. Not known at the first look.
+    pub fn busy(&self) -> Option<f64> {
+        let mut last = self.0.lock().unwrap();
+        if let Some(look) = &*last
+            && look.at.elapsed().as_millis() < 900
+        {
+            return look.busy; // two people are looking, and so soon it would say little
+        }
+        let times = processor_time()?;
+        let busy = last.as_ref().and_then(|then| {
+            let all = times[1].checked_sub(then.times[1]).filter(|a| *a > 0)?;
+            Some(times[0].saturating_sub(then.times[0]) as f64 / all as f64)
+        });
+        *last = Some(Look { at: std::time::Instant::now(), times, busy });
+        busy
+    }
+}
+
+/// What the processor is called, where that is easy to find.
+pub fn processor_name() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let text = std::fs::read_to_string("/proc/cpuinfo").ok()?;
+        let line = text.lines().find(|l| l.starts_with("model name"))?;
+        Some(line.split_once(':')?.1.trim().to_owned())
+    }
+    #[cfg(not(target_os = "linux"))]
+    None
+}
+
+/// How long all the cores together have worked, and how long there has been, in some unit.
+fn processor_time() -> Option<[u64; 2]> {
+    #[cfg(target_os = "linux")]
+    {
+        read_stat(&std::fs::read_to_string("/proc/stat").ok()?)
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::GetSystemTimes;
+        let [mut idle, mut kernel, mut user]: [FILETIME; 3] = unsafe { std::mem::zeroed() };
+        if unsafe { GetSystemTimes(&raw mut idle, &raw mut kernel, &raw mut user) } == 0 {
+            return None;
+        }
+        let number = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+        let all = number(kernel) + number(user); // the kernel's has the idle time in it
+        Some([all.saturating_sub(number(idle)), all])
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    None
+}
+
+/// The first line of /proc/stat: user, nice, system, idle, iowait, irq, softirq, steal, and two that
+/// are in user and nice already.
+#[cfg(any(target_os = "linux", test))]
+fn read_stat(text: &str) -> Option<[u64; 2]> {
+    let line = text.lines().next()?.strip_prefix("cpu ")?;
+    let times: Vec<u64> = line.split_whitespace().take(8).map_while(|t| t.parse().ok()).collect();
+    let all: u64 = times.iter().sum();
+    let idle = times.get(3)? + times.get(4)?;
+    Some([all - idle, all])
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn proc_stat_is_read() {
+        let text = "cpu  10 1 5 80 4 0 0 0 7 0\ncpu0 1 1 1 1\n";
+        assert_eq!(super::read_stat(text), Some([16, 100]));
+        assert_eq!(super::read_stat("intr 5"), None);
+    }
+}
+
 /// The main memory a process has in use, in bytes. A model file that is mapped into it counts.
 pub fn memory_of(process: u32) -> Option<u64> {
     #[cfg(target_os = "linux")]

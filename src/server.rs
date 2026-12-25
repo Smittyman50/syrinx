@@ -1,11 +1,13 @@
 //! Puts the parts together and runs them until the server is told to stop.
 
+use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use axum::serve::ListenerExt;
+use futures_util::FutureExt;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
@@ -13,8 +15,11 @@ use crate::adapters;
 use crate::api::{self, App};
 use crate::config::Config;
 use crate::dashboard::Gpus;
+use crate::editor::{self, ConfigFile};
 use crate::engine::{Engine, Memory};
 use crate::keys::KeyStore;
+use crate::logs::Logs;
+use crate::process::Processor;
 use crate::stats::Stats;
 use crate::voices::Library;
 
@@ -37,14 +42,89 @@ pub fn engines(config: &Config, base: &Path) -> Result<Vec<Arc<Engine>>> {
     Ok(engines)
 }
 
-pub async fn serve(config: Config, base: &Path, stop: CancellationToken) -> Result<()> {
-    let listener = TcpListener::bind(config.server.listen)
-        .await
-        .with_context(|| format!("can't listen on {}", config.server.listen))?;
-    run(config, base, listener, stop).await
+/// What outlasts a restart from the dashboard.
+pub struct Host {
+    pub file: ConfigFile,
+    pub stats: Arc<Stats>,
+    pub logs: Arc<Logs>,
+    pub gpus: Gpus,
+    pub processor: Processor,
+    /// Held while the config file is changed.
+    pub saving: Mutex<()>,
 }
 
-pub async fn run(config: Config, base: &Path, listener: TcpListener, stop: CancellationToken) -> Result<()> {
+impl Host {
+    pub fn new(config: &Path, logs: Arc<Logs>) -> Result<Arc<Host>> {
+        Ok(Arc::new(Host {
+            file: ConfigFile::new(config)?,
+            stats: Arc::default(),
+            logs,
+            gpus: Gpus::default(),
+            processor: Processor::default(),
+            saving: Mutex::default(),
+        }))
+    }
+}
+
+/// Run the server with this config file until it is told to stop.
+pub async fn serve(host: Arc<Host>, stop: CancellationToken) -> Result<()> {
+    let text = host.file.read()?;
+    let begun = begin(&host, &text, None).await?;
+    serve_on(host, text, begun, stop).await
+}
+
+/// The same from the point where it listens.
+pub async fn serve_on(host: Arc<Host>, mut text: String, begun: Begun, stop: CancellationToken) -> Result<()> {
+    let Begun { mut listener, mut asked } = begun;
+    loop {
+        let at = listener.local_addr()?;
+        if !run(&host, &text, listener, &stop).await? {
+            return Ok(());
+        }
+        host.stats.forget_sent();
+        tracing::info!("starting again with the config file as it is now");
+        let new = match host.file.read() {
+            Ok(new) => begin(&host, &new, Some((asked, at))).await.map(|begun| (new, begun)),
+            Err(e) => Err(e),
+        };
+        let begun = match new {
+            Ok((new, begun)) => {
+                text = new;
+                begun
+            }
+            Err(e) => {
+                tracing::error!("that failed, so it goes on with the settings from before: {e:#}");
+                begin(&host, &text, Some((asked, at))).await?
+            }
+        };
+        Begun { listener, asked } = begun;
+    }
+}
+
+/// A server that listens, but doesn't answer yet.
+pub struct Begun {
+    pub listener: TcpListener,
+    /// The address in the config file. Its port can be 0, for any that is free.
+    pub asked: SocketAddr,
+}
+
+/// See whether this config can work, and listen. `before` is what the last run was asked to listen on,
+/// and what that became.
+pub async fn begin(host: &Host, text: &str, before: Option<(SocketAddr, SocketAddr)>) -> Result<Begun> {
+    let file = || format!("in the config file {}", host.file.path.display());
+    let config = Config::parse(text, &host.file.base).with_context(file)?;
+    engines(&config, &host.file.base).with_context(file)?;
+    let asked = config.server.listen;
+    let at = before.filter(|(then, _)| *then == asked).map_or(asked, |(_, at)| at);
+    let listener = TcpListener::bind(at).await.with_context(|| format!("can't listen on {at}"))?;
+    Ok(Begun { listener, asked })
+}
+
+/// Returns true when it has to begin again, with the config file as it is then.
+async fn run(host: &Arc<Host>, text: &str, listener: TcpListener, stop: &CancellationToken) -> Result<bool> {
+    let base = &host.file.base;
+    let config = Config::parse(text, base)?;
+    let again = CancellationToken::new();
     let keys = KeyStore::open(config.keys_file())?;
     if !config.server.require_keys {
         tracing::warn!("require_keys is false: anyone who can reach this server can use it and change its voices");
@@ -75,18 +155,25 @@ pub async fn run(config: Config, base: &Path, listener: TcpListener, stop: Cance
         library,
         engines,
         started: jiff::Timestamp::now(),
-        stats: Arc::new(Stats::default()),
-        gpus: Gpus::default(),
+        host: host.clone(),
+        config_revision: editor::revision(text),
+        again: again.clone(),
     });
     // Small pieces of sound have to leave at once.
     let listener = listener.tap_io(|socket| {
         let _ = socket.set_nodelay(true);
     });
-    let serving =
-        axum::serve(listener, api::router(app.clone())).with_graceful_shutdown(stop.clone().cancelled_owned());
+    let over = {
+        let (stop, again) = (stop.clone(), again.clone());
+        async move {
+            tokio::select! { () = stop.cancelled() => {}, () = again.cancelled() => {} }
+        }
+        .shared()
+    };
+    let serving = axum::serve(listener, api::router(app.clone())).with_graceful_shutdown(over.clone());
     let result = tokio::select! {
         result = serving.into_future() => result,
-        () = async { stop.cancelled().await; tokio::time::sleep(FINISH).await } => Ok(()),
+        () = async { over.await; tokio::time::sleep(FINISH).await } => Ok(()),
     };
     stop_engines.cancel();
     for engine in running {
@@ -94,5 +181,6 @@ pub async fn run(config: Config, base: &Path, listener: TcpListener, stop: Cance
     }
     app.keys.flush();
     tracing::info!("stopped");
-    Ok(result?)
+    result?;
+    Ok(again.is_cancelled() && !stop.is_cancelled())
 }
