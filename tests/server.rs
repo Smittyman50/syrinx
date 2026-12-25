@@ -564,7 +564,16 @@ async fn models_are_loaded_and_unloaded_by_hand() {
     b.until("a new start", |b| b.logged("start") == 3).await;
     b.until_loaded("qwen", true).await;
 
-    assert_eq!(press(&admin, "qwen", "unload").await.unwrap().status(), 200);
+    // It's busy for a moment after a start, with a word in each voice.
+    let begun = Instant::now();
+    loop {
+        let status = press(&admin, "qwen", "unload").await.unwrap().status().as_u16();
+        if status == 200 {
+            break;
+        }
+        assert!(status == 409 && begun.elapsed() < Duration::from_secs(10), "{status}");
+        sleep(Duration::from_millis(20)).await;
+    }
     assert_eq!(press(&admin, "qwen", "load").await.unwrap().status(), 200);
     b.until_loaded("qwen", true).await;
     assert_eq!(press(&admin, "zonos", "load").await.unwrap().json::<Value>().await.unwrap()["state"], "starting");
