@@ -12,8 +12,10 @@ use tokio_util::sync::CancellationToken;
 use crate::adapters;
 use crate::api::{self, App};
 use crate::config::Config;
+use crate::dashboard::Gpus;
 use crate::engine::{Engine, Memory};
 use crate::keys::KeyStore;
+use crate::stats::Stats;
 use crate::voices::Library;
 
 /// How long speech in progress may go on after the server is told to stop.
@@ -67,7 +69,15 @@ pub async fn run(config: Config, base: &Path, listener: TcpListener, stop: Cance
         voices.len()
     );
 
-    let app = Arc::new(App { config: config.server, keys, library, engines, started: jiff::Timestamp::now() });
+    let app = Arc::new(App {
+        config: config.server,
+        keys,
+        library,
+        engines,
+        started: jiff::Timestamp::now(),
+        stats: Arc::new(Stats::default()),
+        gpus: Gpus::default(),
+    });
     // Small pieces of sound have to leave at once.
     let listener = listener.tap_io(|socket| {
         let _ = socket.set_nodelay(true);

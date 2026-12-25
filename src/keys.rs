@@ -30,6 +30,10 @@ pub enum Permission {
     Speak,
     /// Add and delete voices
     ManageVoices,
+    /// Look at the dashboard
+    ViewDashboard,
+    /// Everything, and on the dashboard also load and unload models and make and revoke keys
+    Admin,
 }
 
 impl fmt::Display for Permission {
@@ -37,6 +41,8 @@ impl fmt::Display for Permission {
         f.write_str(match self {
             Permission::Speak => "speak",
             Permission::ManageVoices => "manage-voices",
+            Permission::ViewDashboard => "view-dashboard",
+            Permission::Admin => "admin",
         })
     }
 }
@@ -48,6 +54,12 @@ pub struct Key {
     hash: String,
     pub permissions: Vec<Permission>,
     pub created: Timestamp,
+}
+
+impl Key {
+    pub fn may(&self, wanted: Permission) -> bool {
+        self.permissions.iter().any(|p| [wanted, Permission::Admin].contains(p))
+    }
 }
 
 pub struct KeyStore {
@@ -92,6 +104,11 @@ impl KeyStore {
 
     pub fn last_used(&self) -> Result<HashMap<String, Timestamp>> {
         Self::read(&self.used_path())
+    }
+
+    /// When each key was last used, up to now. Only the server knows that.
+    pub fn used(&self) -> HashMap<String, Timestamp> {
+        self.used.lock().unwrap().times.clone()
     }
 
     fn change<T>(&self, change: impl FnOnce(&mut Vec<Key>) -> Result<T>) -> Result<T> {

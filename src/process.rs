@@ -4,6 +4,7 @@
 use std::io;
 use std::process::Stdio;
 
+use serde::Serialize;
 use tokio::process::{Child, Command};
 
 /// Keeps the engine tied to this process. Must live as long as the engine.
@@ -40,23 +41,59 @@ pub fn spawn(mut command: Command) -> io::Result<(Child, Tie)> {
     Ok((child, tie))
 }
 
+/// The machine's memory, in bytes.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct Memory {
+    /// What programs can still have.
+    pub free: u64,
+    pub total: u64,
+}
+
 /// Memory that programs can still have, in bytes, where the system tells.
 pub fn free_memory() -> Option<u64> {
+    memory().map(|m| m.free)
+}
+
+/// A line like `MemAvailable:    123 kB` from a file in /proc, in bytes.
+#[cfg(target_os = "linux")]
+fn kilobytes(text: &str, name: &str) -> Option<u64> {
+    let line = text.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix(':'))?;
+    Some(line.trim().strip_suffix("kB")?.trim().parse::<u64>().ok()? * 1024)
+}
+
+pub fn memory() -> Option<Memory> {
     #[cfg(target_os = "linux")]
     {
         let text = std::fs::read_to_string("/proc/meminfo").ok()?;
-        let line = text.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?;
-        Some(line.trim().strip_suffix("kB")?.trim().parse::<u64>().ok()? * 1024)
+        Some(Memory { free: kilobytes(&text, "MemAvailable")?, total: kilobytes(&text, "MemTotal")? })
     }
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
         let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
         status.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
-        (unsafe { GlobalMemoryStatusEx(&raw mut status) } != 0).then_some(status.ullAvailPhys)
+        let told = unsafe { GlobalMemoryStatusEx(&raw mut status) } != 0;
+        told.then_some(Memory { free: status.ullAvailPhys, total: status.ullTotalPhys })
     }
     #[cfg(not(any(target_os = "linux", windows)))]
     None
+}
+
+/// The main memory a process has in use, in bytes. A model file that is mapped into it counts.
+pub fn memory_of(process: u32) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        kilobytes(&std::fs::read_to_string(format!("/proc/{process}/status")).ok()?, "VmRSS")
+    }
+    #[cfg(windows)]
+    {
+        windows::memory_of(process)
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        let _ = process;
+        None
+    }
 }
 
 #[cfg(windows)]
@@ -70,6 +107,22 @@ mod windows {
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject,
     };
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+
+    pub fn memory_of(process: u32) -> Option<u64> {
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process);
+            if handle.is_null() {
+                return None;
+            }
+            let mut memory: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
+            let size = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+            let told = K32GetProcessMemoryInfo(handle, &raw mut memory, size) != 0;
+            CloseHandle(handle);
+            told.then_some(memory.WorkingSetSize as u64)
+        }
+    }
 
     /// Windows ends the processes in the job when its last handle closes, however this process ends.
     pub struct Job(HANDLE);

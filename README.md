@@ -51,6 +51,7 @@ This copies each `<name>.wav` with its text in `<name>.txt`, and leaves the fold
 | `POST /v1/audio/voices` | `manage-voices` |
 | `DELETE /v1/audio/voices/{name}` | `manage-voices` |
 | `GET /health` | no key needed |
+| `GET /`, the [dashboard](#dashboard) | `view-dashboard` |
 
 Send the key as `Authorization: Bearer <key>`. Errors are `{"error": {"message", "type"}}` with an error status.
 
@@ -75,11 +76,34 @@ curl -N http://localhost:8880/v1/audio/speech -H "Authorization: Bearer $KEY" \
   ffplay -f s16le -ar 24000 -ch_layout mono -
 ```
 
+## Dashboard
+
+Open the server's address in a browser, such as `http://localhost:8880/`, and give it a key that is an `admin`:
+
+```
+syrinx key add "My browser" --allow admin
+```
+
+**Requests** shows what is being spoken and what is waiting, and for the last 500 requests how long the first sound took, how fast sound was made and what went wrong. **Models** has a row for each model, with its state, its memory and its last problem. The menu at the top right says what is loaded on every page. Looking doesn't load a model. The history is kept in memory, so it's empty after a restart. The text to speak is never part of it.
+
+An `admin` can also:
+
+- **load and unload models.** A model that is speaking can't be unloaded. One that was unloaded comes back with the next request for it, also when it's normally kept loaded, and then is kept loaded again.
+- **make and revoke keys.** A new key is shown once. The key you are using can't be revoked there.
+
+A key that may only `view-dashboard` sees the same without the buttons and the list of keys.
+
+The key stays in the browser tab until that is closed. It crosses the network with every update, so use HTTPS where others could listen in. With `require_keys = false` everyone can look at the dashboard, and nobody gets the buttons.
+
+Speed is measured up to the last sound the client took. A client that takes it slowly makes it look lower. Memory on a graphics card is shown for NVIDIA cards, if `nvidia-smi` is there.
+
+Versions before the dashboard can't read a key file with `view-dashboard` or `admin` in it, and then refuse every key. Revoke such keys before going back to one.
+
 ## Keys and voices
 
 `syrinx key add | list | revoke` and `syrinx voice list | import | set | delete` count at once, also while the server runs. One exception: a voice deleted this way can't be used any more, but stays in the engine's memory until the engine restarts. Deleting it through the API clears that too, except from ZONOS, which can't forget a voice before it stops.
 
-Only hashes of the keys are kept, in `keys.json` next to the voices folder. A key may only `speak` unless you allow `manage-voices`.
+Only hashes of the keys are kept, in `keys.json` next to the voices folder. A key may only `speak` unless you allow `manage-voices`, `view-dashboard` or `admin`, which is everything. Whoever has an `admin` key can make more keys, so give it to nobody else.
 
 Each voice is a folder with the original recording, its text, and the files prepared for each engine. To back up every voice, back up `voices_dir`. The API never gives out a recording, and neither recordings nor spoken text are logged.
 
@@ -102,6 +126,8 @@ On Windows, Rust needs a linker: Microsoft's C++ Build Tools, or with the `x86_6
 | `src/adapters/` | what is particular to each engine |
 | `src/voices.rs` | the voice library and the import |
 | `src/keys.rs` | API keys |
+| `src/stats.rs` | what is remembered of each request |
+| `src/dashboard.rs`, `src/dashboard/` | the dashboard, and the page itself |
 
 ## License
 

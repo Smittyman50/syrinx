@@ -435,6 +435,207 @@ async fn the_model_is_chosen() {
     assert!(why.contains("it works with: qwen, another"), "{why}");
 }
 
+#[tokio::test]
+async fn the_dashboard() {
+    let engines = [("qwen", "queue_limit = 1"), ("zonos", "idle_stop_seconds = 1")];
+    let b = Bench::start(&engines, json!({})).await;
+    b.loaded().await;
+    b.add_duke().await;
+
+    // The page needs no key. What it shows needs one that is meant for it.
+    for (path, kind) in
+        [("/", "text/html"), ("/dashboard/style.css", "text/css"), ("/dashboard/app.js", "text/javascript")]
+    {
+        let page = b.http.get(format!("{}{path}", b.url)).send().await.unwrap();
+        assert_eq!(page.status(), 200);
+        assert!(page.headers()["content-type"].to_str().unwrap().starts_with(kind));
+        assert!(page.headers()["content-security-policy"].to_str().unwrap().contains("default-src 'none'"));
+    }
+    let look =
+        |key: &str, after: u64| b.http.get(format!("{}/dashboard/data?after={after}", b.url)).bearer_auth(key).send();
+    let bare = b.http.get(format!("{}/dashboard/data", b.url)).send().await.unwrap();
+    problem(bare, 401).await;
+    assert!(problem(look(&b.all, 0).await.unwrap(), 403).await.contains("view-dashboard"));
+    let key = KeyStore::open(&b.path("data/keys.json")).unwrap().add("me", &[Permission::ViewDashboard]).unwrap();
+    assert_eq!(b.http.get(format!("{}/v1/models", b.url)).bearer_auth(&key).send().await.unwrap().status(), 403);
+    let data = async |after: u64| look(&key, after).await.unwrap().json::<Value>().await.unwrap();
+
+    let before = data(0).await;
+    assert_eq!(before["requests"]["recent"], json!([]));
+    let (qwen, zonos) = (&before["engines"][0], &before["engines"][1]);
+    assert_eq!((&qwen["status"]["state"], &qwen["status"]["voices"]), (&json!("ready"), &json!(1)));
+    assert!(qwen["memory"].as_u64().unwrap() > 100_000, "{qwen}");
+    assert!(before["memory"]["total"].as_u64() > before["memory"]["free"].as_u64());
+    assert_eq!((&zonos["status"]["state"], &zonos["memory"]), (&json!("stopped"), &Value::Null));
+    sleep(Duration::from_millis(300)).await;
+    assert!(b.log_of("zonos").is_empty(), "looking doesn't load a model");
+
+    // One that ends well, one that is refused, one that fails and one that is hung up on.
+    let secret = "Confidential words.";
+    assert_eq!(
+        b.say(json!({"voice": "duke", "input": secret})).send().await.unwrap().bytes().await.unwrap().len(),
+        10_000
+    );
+    problem(b.say(json!({"voice": "nobody", "input": secret})).send().await.unwrap(), 404).await;
+    b.control(json!({"speech": "cut"}));
+    assert!(b.say_as_duke().await.bytes().await.is_err());
+    b.control(json!({"pieces": 1000, "gap_ms": 20}));
+    let mut sound = b.say_as_duke().await.bytes_stream();
+    sound.next().await.unwrap().unwrap();
+    let during = data(0).await;
+    let active = &during["requests"]["active"];
+    assert_eq!(
+        (active.as_array().unwrap().len(), &active[0]["voice"], &active[0]["end"]),
+        (1, &json!("duke"), &Value::Null)
+    );
+    assert!(active[0]["first_sound_ms"].is_u64());
+    // A wav is only sent when it's finished, so hanging up on it is noticed in another place.
+    drop(sound);
+    b.until("the engine stops", |b| b.logged("stopped") == 1).await;
+    let wav = tokio::spawn(b.say(json!({"voice": "duke", "input": "x", "response_format": "wav"})).send());
+    b.until("it speaks", |b| b.logged("speak") == 4).await;
+    wav.abort();
+    b.until("the engine stops", |b| b.logged("stopped") == 2).await;
+
+    let begun = Instant::now();
+    let after = loop {
+        let now = data(0).await;
+        if now["requests"]["recent"].as_array().unwrap().len() == 5 {
+            break now;
+        }
+        assert!(begun.elapsed() < Duration::from_secs(20), "{now}");
+        sleep(Duration::from_millis(20)).await;
+    };
+    let recent = after["requests"]["recent"].as_array().unwrap();
+    let ends: Vec<_> = recent.iter().map(|r| r["end"].as_str().unwrap()).collect();
+    assert_eq!(ends, ["done", "refused", "failed", "left", "left"]);
+    let first = &recent[0];
+    assert_eq!((&first["key"], &first["model"], &first["chars"]), (&json!("speak"), &json!("qwen"), &json!(19)));
+    assert!((first["sound_seconds"].as_f64().unwrap() - 10_000.0 / 48_000.0).abs() < 1e-9);
+    assert!(first["speaking_ms"].is_u64() && first["waited_ms"].is_u64() && first["problem"].is_null());
+    assert!(recent[1]["problem"].as_str().unwrap().contains("nobody") && recent[1]["status"] == 404);
+    assert!(recent[2]["problem"].as_str().unwrap().contains("cut off"));
+    assert_eq!(after["requests"]["totals"]["requests"], 5);
+    assert!(!after.to_string().contains("Confidential"));
+    assert_eq!(data(3).await["requests"]["recent"].as_array().unwrap().len(), 2, "only what is new");
+
+    // A model that breaks says so.
+    b.control(json!({"speech": "die"}));
+    problem(b.say_as_duke().await, 502).await;
+    b.control(json!({}));
+    b.until("a new start", |b| b.logged("start") == 2).await;
+    b.loaded().await;
+    let broken = data(0).await["engines"][0]["status"].clone();
+    assert_eq!(broken["broke"], 1);
+    assert!(broken["fault"]["what"].as_str().unwrap().contains("it stopped"));
+}
+
+#[tokio::test]
+async fn models_are_loaded_and_unloaded_by_hand() {
+    let engines = [("qwen", ""), ("zonos", "idle_stop_seconds = 600")];
+    let b = Bench::start(&engines, json!({"load_ms": 300})).await;
+    b.loaded().await;
+    b.add_duke().await;
+    let keys = KeyStore::open(&b.path("data/keys.json")).unwrap();
+    let admin = keys.add("me", &[Permission::Admin]).unwrap();
+    let viewer = keys.add("viewer", &[Permission::ViewDashboard]).unwrap();
+    let press = |key: &str, id: &str, what: &str| {
+        b.http.post(format!("{}/dashboard/models/{id}/{what}", b.url)).bearer_auth(key).send()
+    };
+    for key in [&b.all, &viewer] {
+        problem(press(key, "qwen", "unload").await.unwrap(), 403).await;
+    }
+    problem(press(&admin, "nothing", "load").await.unwrap(), 404).await;
+
+    // One that is kept loaded stays away until somebody wants it.
+    let old = engine_process(&b.log());
+    let gone = press(&admin, "qwen", "unload").await.unwrap();
+    assert_eq!((gone.status().as_u16(), gone.json::<Value>().await.unwrap()), (200, json!({"state": "stopped"})));
+    assert!(!is_running(old));
+    sleep(Duration::from_millis(1500)).await;
+    assert_eq!(b.logged("start"), 1);
+    assert_eq!(press(&admin, "qwen", "unload").await.unwrap().status(), 200, "it already is");
+    assert_eq!(b.say_as_duke().await.bytes().await.unwrap().len(), 10_000);
+    assert_eq!(b.logged("start"), 2);
+    // Then it's kept loaded as before, and started again when it breaks.
+    b.control(json!({"speech": "die"}));
+    problem(b.say_as_duke().await, 502).await;
+    b.control(json!({}));
+    b.until("a new start", |b| b.logged("start") == 3).await;
+    b.until_loaded("qwen", true).await;
+
+    assert_eq!(press(&admin, "qwen", "unload").await.unwrap().status(), 200);
+    assert_eq!(press(&admin, "qwen", "load").await.unwrap().status(), 200);
+    b.until_loaded("qwen", true).await;
+    assert_eq!(press(&admin, "zonos", "load").await.unwrap().json::<Value>().await.unwrap()["state"], "starting");
+    b.until_loaded("zonos", true).await;
+    assert_eq!(press(&admin, "zonos", "unload").await.unwrap().status(), 200);
+    b.until_loaded("zonos", false).await;
+
+    // Speech in progress isn't cut off.
+    b.control(json!({"pieces": 20, "gap_ms": 50}));
+    let speech = b.say_as_duke().await;
+    assert!(problem(press(&admin, "qwen", "unload").await.unwrap(), 409).await.contains("busy"));
+    assert_eq!(speech.bytes().await.unwrap().len(), 40_000);
+}
+
+#[tokio::test]
+async fn keys_are_made_on_the_dashboard() {
+    let mut b = Bench::start(&[("qwen", "")], json!({})).await;
+    let store = KeyStore::open(&b.path("data/keys.json")).unwrap();
+    let admin = store.add("me", &[Permission::Admin]).unwrap();
+    let viewer = store.add("viewer", &[Permission::ViewDashboard]).unwrap();
+    let url = format!("{}/dashboard/keys", b.url);
+    let make = async |key: &str, body: Value| b.http.post(&url).bearer_auth(key).json(&body).send().await.unwrap();
+    let list = async |key: &str| b.http.get(&url).bearer_auth(key).send().await.unwrap();
+
+    let wanted = json!({"name": " Phone ", "permissions": ["speak"]});
+    for key in [&b.all, &viewer] {
+        problem(make(key, wanted.clone()).await, 403).await;
+        problem(list(key).await, 403).await;
+    }
+    let made = make(&admin, wanted.clone()).await;
+    assert_eq!((made.status().as_u16(), &made.headers()["cache-control"]), (200, &"no-store".parse().unwrap()));
+    let made: Value = made.json().await.unwrap();
+    assert_eq!(made["name"], "Phone");
+    let phone = made["key"].as_str().unwrap();
+    let models = async |key: &str| {
+        b.http.get(format!("{}/v1/models", b.url)).bearer_auth(key).send().await.unwrap().status().as_u16()
+    };
+    assert_eq!((models(phone).await, models(&admin).await, models(&viewer).await), (200, 200, 403));
+
+    assert!(problem(make(&admin, wanted).await, 409).await.contains("already"));
+    for (name, permissions) in [("", json!(["speak"])), ("x", json!([])), ("x", json!(["fly"]))] {
+        problem(make(&admin, json!({"name": name, "permissions": permissions})).await, 400).await;
+    }
+
+    let listed = list(&admin).await.text().await.unwrap();
+    assert!(!listed.contains("hash") && !listed.contains("syr_"), "{listed}");
+    let listed: Value = serde_json::from_str(&listed).unwrap();
+    let of = |name: &str| listed["keys"].as_array().unwrap().iter().find(|k| k["name"] == name).unwrap().clone();
+    assert_eq!((&of("me")["own"], &of("Phone")["permissions"]), (&json!(true), &json!(["speak"])));
+    assert!(of("Phone")["used"].is_string() && of("speak")["used"].is_null());
+
+    let revoke = async |id: &Value| {
+        b.http.delete(format!("{url}/{}", id.as_str().unwrap())).bearer_auth(&admin).send().await.unwrap()
+    };
+    assert_eq!(revoke(&of("Phone")["id"]).await.status(), 200);
+    assert_eq!(models(phone).await, 401);
+    problem(revoke(&of("Phone")["id"]).await, 404).await;
+    problem(revoke(&of("me")["id"]).await, 409).await;
+
+    // Where no keys are needed, a stranger still can't make one or stop a model.
+    b.stop().await;
+    let config = b.path("syrinx.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, text.replace("[server]", "[server]\nrequire_keys = false")).unwrap();
+    b.serve().await;
+    let look = b.http.get(format!("{}/dashboard/data", b.url)).send().await.unwrap().json::<Value>().await.unwrap();
+    assert_eq!(look["admin"], false);
+    problem(b.http.post(format!("{}/dashboard/keys", b.url)).body("{}").send().await.unwrap(), 401).await;
+    problem(b.http.post(format!("{}/dashboard/models/qwen/unload", b.url)).send().await.unwrap(), 401).await;
+}
+
 fn count(log: &[String], start: &str) -> usize {
     log.iter().filter(|l| l.starts_with(start)).count()
 }

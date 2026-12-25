@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Syrinx</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/dashboard/style.css">
+<script src="/dashboard/app.js" defer></script>
+</head>
+<body>
+<noscript><p class="notice">This page needs JavaScript.</p></noscript>
+
+<main id="lock" hidden>
+  <form id="unlock" class="card">
+    <h1>Syrinx</h1>
+    <label for="key">API key</label>
+    <input id="key" type="password" autocomplete="current-password" spellcheck="false" required>
+    <p id="refused" role="alert"></p>
+    <button type="submit">Open the dashboard</button>
+    <p class="quiet">The key needs the permission <code>view-dashboard</code>, or <code>admin</code> to change things. This tab remembers it until you close it.</p>
+  </form>
+</main>
+
+<div id="page" hidden>
+  <header>
+    <h1>Syrinx</h1>
+    <nav aria-label="Pages">
+      <a href="#/requests">Requests<span id="running"></span></a>
+      <a href="#/models">Models</a>
+      <a href="#/keys" id="to-keys" hidden>Keys</a>
+    </nav>
+    <details id="control">
+      <summary><span id="loaded" class="state"></span></summary>
+      <ul id="menu" class="card"></ul>
+    </details>
+    <button id="leave" type="button" hidden>Lock</button>
+  </header>
+  <p id="offline" class="notice" role="status" hidden></p>
+  <main>
+    <div id="page-models" hidden>
+      <h2>Models</h2>
+      <div class="card scroll">
+        <table>
+          <thead><tr>
+            <th>Model</th><th>State</th><th>Runs on</th><th class="n">Memory</th><th class="n">Voices</th>
+            <th class="n">Waiting</th><th>Kept</th><th></th>
+          </tr></thead>
+          <tbody id="models"></tbody>
+        </table>
+      </div>
+      <h2>Machine</h2>
+      <div id="machine" class="grid"></div>
+      <p id="about" class="quiet"></p>
+    </div>
+
+    <div id="page-keys" hidden>
+    <section aria-labelledby="keys-title">
+      <h2 id="keys-title">API keys</h2>
+      <div class="card">
+        <form id="make">
+          <label>Name <input id="name" maxlength="64" autocomplete="off" required placeholder="Who or what it's for"></label>
+          <fieldset>
+            <legend>It may</legend>
+            <label><input type="checkbox" value="speak" checked> speak</label>
+            <label><input type="checkbox" value="manage-voices"> manage voices</label>
+            <label><input type="checkbox" value="view-dashboard"> view the dashboard</label>
+            <label><input type="checkbox" value="admin"> do everything (admin)</label>
+          </fieldset>
+          <button type="submit">Make a key</button>
+        </form>
+        <p id="keys-said" role="alert"></p>
+        <div id="made" class="notice" hidden>
+          <label for="secret">The key for <b id="made-for"></b>. Copy it now: it's shown only this once.</label>
+          <div class="copy">
+            <input id="secret" readonly spellcheck="false" autocomplete="off">
+            <button id="copy" type="button">Copy</button>
+            <button id="hide" type="button">Done</button>
+          </div>
+        </div>
+        <div class="scroll">
+          <table>
+            <thead><tr><th>Name</th><th>It may</th><th>Made</th><th>Last used</th><th></th></tr></thead>
+            <tbody id="key-rows"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+    </div>
+
+    <div id="page-requests" hidden>
+    <section aria-labelledby="now-title">
+      <h2 id="now-title">Now</h2>
+      <div id="now" class="card"></div>
+    </section>
+
+    <section aria-labelledby="history-title">
+      <h2 id="history-title">History</h2>
+      <div class="filters">
+        <label>Time
+          <select id="range">
+            <option value="900">Last 15 minutes</option>
+            <option value="3600">Last hour</option>
+            <option value="86400" selected>Last 24 hours</option>
+            <option value="0">Everything kept</option>
+          </select>
+        </label>
+        <label>Model <select id="model"><option value="">All models</option></select></label>
+        <span id="kept" class="quiet"></span>
+      </div>
+      <div id="tiles" class="tiles"></div>
+      <div id="legend" class="legend"></div>
+      <div class="grid charts">
+        <figure class="card">
+          <figcaption><b>Time to first sound</b><span>Seconds from the request, with any wait. Log scale</span></figcaption>
+          <div id="first" class="plot"></div>
+        </figure>
+        <figure class="card">
+          <figcaption><b>Speed</b><span>Seconds of sound made in each second. Below 1× it can't keep up with playback</span></figcaption>
+          <div id="speed" class="plot"></div>
+        </figure>
+        <figure class="card wide">
+          <figcaption><b>Requests</b><span id="bucket"></span></figcaption>
+          <div id="count" class="plot"></div>
+        </figure>
+      </div>
+      <div class="card scroll">
+        <table>
+          <caption>Recent requests</caption>
+          <thead><tr>
+            <th>Time</th><th>Result</th><th>Key</th><th>Voice</th><th>Model</th>
+            <th class="n">Characters</th><th class="n">Wait</th><th class="n">First sound</th>
+            <th class="n">Sound</th><th class="n">Speed</th>
+          </tr></thead>
+          <tbody id="rows"></tbody>
+        </table>
+        <button id="more" type="button" hidden>Show more</button>
+      </div>
+    </section>
+    </div>
+  </main>
+</div>
+<div id="tip" role="status" hidden></div>
+</body>
+</html>

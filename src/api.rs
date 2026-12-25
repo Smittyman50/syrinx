@@ -22,8 +22,10 @@ use tokio::time::{Instant, timeout};
 use crate::adapters::{EngineError, PcmStream, SpeechRequest};
 use crate::audio;
 use crate::config::ServerConfig;
+use crate::dashboard::{self, Gpus};
 use crate::engine::{Engine, Lease, Unavailable};
-use crate::keys::{KeyStore, Permission};
+use crate::keys::{Key, KeyStore, Permission};
+use crate::stats::{End, Stats, Track};
 use crate::voices::{Library, NewVoice, Voice};
 
 pub struct App {
@@ -33,6 +35,8 @@ pub struct App {
     /// The default one first.
     pub engines: Vec<Arc<Engine>>,
     pub started: jiff::Timestamp,
+    pub stats: Arc<Stats>,
+    pub gpus: Gpus,
 }
 
 type Shared = State<Arc<App>>;
@@ -45,6 +49,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/audio/speech", post(speech))
         .route("/v1/audio/voices", get(voices).post(add_voice))
         .route("/v1/audio/voices/{name}", delete(delete_voice))
+        .merge(dashboard::routes())
         .method_not_allowed_fallback(|| async {
             ApiError::new(StatusCode::METHOD_NOT_ALLOWED, "this address doesn't take that method")
         })
@@ -55,17 +60,19 @@ pub fn router(app: Arc<App>) -> Router {
 // --------------------------------------------------------------------- errors
 
 #[derive(Debug)]
-struct ApiError {
+pub struct ApiError {
     status: StatusCode,
     message: String,
+    /// The queue was full.
+    busy: bool,
 }
 
 impl ApiError {
-    fn new(status: StatusCode, message: impl Into<String>) -> ApiError {
-        ApiError { status, message: message.into() }
+    pub fn new(status: StatusCode, message: impl Into<String>) -> ApiError {
+        ApiError { status, message: message.into(), busy: false }
     }
 
-    fn bad(message: impl Into<String>) -> ApiError {
+    pub fn bad(message: impl Into<String>) -> ApiError {
         ApiError::new(StatusCode::BAD_REQUEST, message)
     }
 
@@ -108,10 +115,15 @@ impl IntoResponse for ApiError {
 
 impl App {
     /// Called before anything of the request's body is read. Returns the key's name, for the log.
-    fn allow(&self, headers: &HeaderMap, wanted: Permission) -> Result<String, ApiError> {
+    pub fn allow(&self, headers: &HeaderMap, wanted: Permission) -> Result<String, ApiError> {
         if !self.config.require_keys {
             return Ok("-".into());
         }
+        Ok(self.key(headers, wanted)?.name)
+    }
+
+    /// The key that was sent, if it's good for this.
+    pub fn key(&self, headers: &HeaderMap, wanted: Permission) -> Result<Key, ApiError> {
         let sent = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.split_once(' '));
         let Some((_, secret)) = sent.filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer")) else {
             return Err(ApiError::new(
@@ -124,13 +136,13 @@ impl App {
             .check(secret.trim())
             .map_err(|e| ApiError::internal("the API keys can't be read", &e))?
             .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "this API key isn't valid"))?;
-        if !key.permissions.contains(&wanted) {
+        if !key.may(wanted) {
             return Err(ApiError::new(
                 StatusCode::FORBIDDEN,
                 format!("the API key {:?} doesn't have the permission {wanted}", key.name),
             ));
         }
-        Ok(key.name)
+        Ok(key)
     }
 
     fn engine_called(&self, name: &str) -> Result<&Arc<Engine>, ApiError> {
@@ -172,7 +184,7 @@ impl App {
     }
 }
 
-async fn blocking<T: Send + 'static>(
+pub async fn blocking<T: Send + 'static>(
     what: &str,
     work: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
 ) -> Result<T, ApiError> {
@@ -180,7 +192,7 @@ async fn blocking<T: Send + 'static>(
     done.map_err(|e| ApiError::internal(what, &e))
 }
 
-async fn read_json<T: DeserializeOwned>(body: Body, limit: usize) -> Result<T, ApiError> {
+pub async fn read_json<T: DeserializeOwned>(body: Body, limit: usize) -> Result<T, ApiError> {
     let data = to_bytes(body, limit).await.map_err(|_| {
         let size = format!("the request is larger than {:.1} MB, or was cut off", limit as f64 / 1e6);
         ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, size)
@@ -202,7 +214,8 @@ async fn lease(engine: &Engine) -> Result<Lease, ApiError> {
         if let Unavailable::Failed(_) = e {
             tracing::warn!(engine = engine.id, "refused a request: {e}");
         }
-        ApiError::new(StatusCode::SERVICE_UNAVAILABLE, format!("the model {} can't be used now: {e}", engine.id))
+        let message = format!("the model {} can't be used now: {e}", engine.id);
+        ApiError { busy: matches!(e, Unavailable::Busy), ..ApiError::new(StatusCode::SERVICE_UNAVAILABLE, message) }
     })
 }
 
@@ -263,9 +276,23 @@ struct Speech {
 
 async fn speech(State(app): Shared, headers: HeaderMap, body: Body) -> Answer {
     let key = app.allow(&headers, Permission::Speak)?;
+    let track = app.stats.begin(&key);
+    let answer = speak(&app, key, &track, body).await;
+    let status = answer.as_ref().map_or_else(|e| e.status, Response::status);
+    track.note(|r| r.status = Some(status.as_u16()));
+    if let Err(e) = &answer {
+        // 503 is one too many, or a model that isn't there: only the last is a failure of the server.
+        let end = if e.status.is_client_error() || e.busy { End::Refused } else { End::Failed };
+        track.end(end, Some(&e.message));
+    }
+    answer
+}
+
+async fn speak(app: &Arc<App>, key: String, track: &Arc<Track>, body: Body) -> Answer {
     let request: Speech = read_json(body, 1_000_000).await?;
     let text = request.input.trim();
     let chars = text.chars().count();
+    track.note(|r| r.chars = chars);
     if text.is_empty() {
         return Err(ApiError::bad("'input' has no text to speak"));
     }
@@ -291,12 +318,16 @@ async fn speech(State(app): Shared, headers: HeaderMap, body: Body) -> Answer {
     })?;
     let name = voice.meta.name.clone();
     let model = request.model.as_deref().filter(|m| !m.is_empty());
+    track.note(|r| r.voice = Some(name.clone()));
     let engine = app.choose(&voice, model)?.clone();
+    track.note(|r| r.model = Some(engine.id.clone()));
 
     // From here on, a client that hangs up drops this function where it is, and its turn with it.
     let asked = Instant::now();
     let lease = lease(&engine).await?;
-    let waited = asked.elapsed();
+    let turn = Instant::now();
+    let waited = turn - asked;
+    track.note(|r| r.waited_ms = Some(waited.as_millis() as u64));
     let failed = |e: EngineError| {
         tracing::warn!(engine = engine.id, voice = name, "couldn't speak: {e}");
         ApiError::engine(&engine, e)
@@ -329,17 +360,29 @@ async fn speech(State(app): Shared, headers: HeaderMap, body: Body) -> Answer {
             return Err(failed(EngineError::Failed(format!("it made no sound for {} seconds", limit.as_secs()))));
         }
     };
+    let first_sound = asked.elapsed();
+    track.note(|r| r.first_sound_ms = Some(first_sound.as_millis() as u64));
     tracing::info!(
         engine = engine.id,
         voice = name,
         key,
         chars,
         waited_ms = waited.as_millis() as u64,
-        first_sound_ms = asked.elapsed().as_millis() as u64,
+        first_sound_ms = first_sound.as_millis() as u64,
         "speaking"
     );
-    let speaking =
-        Speaking { first: Some(first), sound, lease, engine, limit, asked, bytes: 0, end: "the listener left" };
+    let speaking = Speaking {
+        first: Some(first),
+        sound,
+        lease,
+        engine,
+        limit,
+        asked,
+        turn,
+        bytes: 0,
+        end: "the listener left",
+        track: track.clone(),
+    };
 
     if as_wav {
         let mut speaking = speaking;
@@ -372,11 +415,18 @@ struct Speaking {
     engine: Arc<Engine>,
     limit: Duration,
     asked: Instant,
+    turn: Instant,
     bytes: usize,
     end: &'static str,
+    track: Arc<Track>,
 }
 
 impl Speaking {
+    /// How much sound there has been.
+    fn seconds(&self) -> f64 {
+        self.bytes as f64 / f64::from(audio::RATE * 2)
+    }
+
     async fn next(&mut self) -> Option<Result<Bytes, EngineError>> {
         if self.end == "failed" {
             return None;
@@ -389,12 +439,20 @@ impl Speaking {
             }),
         };
         match &piece {
-            Some(Ok(p)) => self.bytes += p.len(),
+            Some(Ok(p)) => {
+                self.bytes += p.len();
+                let (sound, took) = (self.seconds(), self.turn.elapsed());
+                self.track.note(|r| (r.sound_seconds, r.speaking_ms) = (sound, Some(took.as_millis() as u64)));
+            }
             Some(Err(e)) => {
                 self.end = "failed";
                 tracing::warn!(engine = self.engine.id, "speech was cut off: {e}");
+                self.track.end(End::Failed, Some(&format!("speech was cut off: {e}")));
             }
-            None => self.end = "done",
+            None => {
+                self.end = "done";
+                self.track.end(End::Done, None);
+            }
         }
         piece
     }
@@ -402,7 +460,7 @@ impl Speaking {
 
 impl Drop for Speaking {
     fn drop(&mut self) {
-        let sound = self.bytes as f64 / f64::from(audio::RATE * 2);
+        let sound = self.seconds();
         let took = self.asked.elapsed().as_secs_f64();
         tracing::info!(engine = self.engine.id, "{}: {sound:.1} s of sound in {took:.1} s", self.end);
     }
