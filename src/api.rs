@@ -20,7 +20,7 @@ use serde_json::{Map, Value, json};
 use tokio::time::{Instant, timeout};
 use tokio_util::sync::CancellationToken;
 
-use crate::adapters::{EngineError, PcmStream, SpeechRequest};
+use crate::adapters::{EngineError, Limits, PcmStream, SpeechRequest};
 use crate::audio;
 use crate::config::ServerConfig;
 use crate::dashboard;
@@ -230,6 +230,18 @@ async fn health() -> Response {
     axum::Json(json!({"status": "ok"})).into_response()
 }
 
+/// What a client needs to know before it makes a voice for a model.
+fn cloning(limits: Limits) -> Value {
+    if !limits.can_clone {
+        return json!({"can_clone": false});
+    }
+    json!({
+        "can_clone": true,
+        "max_reference_seconds": limits.max_reference_seconds,
+        "needs_transcript": limits.needs_transcript,
+    })
+}
+
 async fn models(State(app): Shared, headers: HeaderMap) -> Answer {
     app.allow(&headers, Permission::Speak)?;
     let data: Vec<Value> = app
@@ -237,15 +249,18 @@ async fn models(State(app): Shared, headers: HeaderMap) -> Answer {
         .iter()
         .enumerate()
         .map(|(i, e)| {
-            json!({
+            let mut model = json!({
                 "id": e.id,
                 "object": "model",
                 "created": app.started.as_second(),
                 "owned_by": "syrinx",
                 "default": i == 0,
                 "loaded": e.is_loaded(),
-                "can_clone": e.adapter.limits().can_clone,
-            })
+            });
+            if let (Value::Object(model), Value::Object(more)) = (&mut model, cloning(e.adapter.limits())) {
+                model.extend(more);
+            }
+            model
         })
         .collect();
     Ok(axum::Json(json!({"object": "list", "data": data})).into_response())
@@ -520,6 +535,9 @@ async fn add_voice(State(app): Shared, headers: HeaderMap, body: Body) -> Answer
     for engine in &app.engines {
         match new.unusable_by(&*engine.adapter) {
             None => able.push(engine),
+            Some(why) if new.default_model.as_ref() == Some(&engine.id) => {
+                return Err(ApiError::bad(format!("{} can't be this voice's default model: {why}", engine.id)));
+            }
             Some(why) => reasons.push(format!("{}: {why}", engine.id)),
         }
     }
@@ -559,4 +577,19 @@ async fn delete_voice(State(app): Shared, headers: HeaderMap, Path(name): Path<S
     }
     tracing::info!(key, "deleted the voice {name}");
     Ok(axum::Json(json!({"name": name, "status": "deleted"})).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_model_that_cant_clone_has_no_limits() {
+        let limits = Limits { can_clone: false, needs_transcript: true, max_reference_seconds: 30.0 };
+        assert_eq!(cloning(limits), json!({"can_clone": false}));
+        assert_eq!(
+            cloning(Limits { can_clone: true, ..limits }),
+            json!({"can_clone": true, "max_reference_seconds": 30.0, "needs_transcript": true})
+        );
+    }
 }

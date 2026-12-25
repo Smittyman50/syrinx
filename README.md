@@ -64,11 +64,11 @@ Send the key as `Authorization: Bearer <key>`. Errors are `{"error": {"message",
 
 `language` can be a name such as `English` for both. ZONOS also takes codes such as `en_gb` or `nl`. A field that the model doesn't know is ignored.
 
-`GET /v1/models` lists the default model first, with `loaded` for each. A request for one that isn't loaded waits for it, 25 seconds at most, and then gets a 503.
+`GET /v1/models` lists the default model first, with `loaded` for each. `max_reference_seconds` is the longest recording it can make a voice from, as set in the config, and `needs_transcript` says whether it needs `ref_text` for that. A model that can't make voices from recordings (`can_clone` is false) has neither. A request for one that isn't loaded waits for it, 25 seconds at most, and then gets a 503.
 
 What goes wrong before the first sound is an error status. What goes wrong later cuts the connection. If the client hangs up, the engine stops.
 
-**Adding a voice** takes `name`, `wav_b64` (a WAV file) and `ref_text` (what is said in the recording). Without `ref_text`, or with a recording longer than 30 seconds, only ZONOS can use the voice. `models` in the list of voices says which can. Optional are `default_model`, `person` (whose voice it is) and `agreed_on` (a date). Names are kept in lowercase. A name that exists is replaced.
+**Adding a voice** takes `name`, `wav_b64` (a WAV file) and `ref_text` (what is said in the recording). Without `ref_text`, or with a recording longer than 30 seconds, only ZONOS can use the voice. `models` in the list of voices says which can. Optional are `default_model`, `person` (whose voice it is) and `agreed_on` (a date). A `default_model` that can't use the recording is refused, and nothing is saved. Names are kept in lowercase. A name that exists is replaced.
 
 ```
 curl -N http://localhost:8880/v1/audio/speech -H "Authorization: Bearer $KEY" \

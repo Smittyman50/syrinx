@@ -704,6 +704,61 @@ async fn zonos_speaks_on_demand() {
 }
 
 #[tokio::test]
+async fn models_say_what_recordings_they_take() {
+    // Neither is started for this: qwen takes too long to load, and zonos waits to be wanted.
+    let b = Bench::start(&[("qwen", ""), ("zonos", "idle_stop_seconds = 60")], json!({"load_ms": 60_000})).await;
+    let models = b.json("/v1/models").await["data"].clone();
+    let shown = |i: usize| {
+        let m = &models[i];
+        json!([m["id"], m["default"], m["loaded"], m["can_clone"], m["max_reference_seconds"], m["needs_transcript"]])
+    };
+    assert_eq!(shown(0), json!(["qwen", true, false, true, 30.0, true]));
+    assert_eq!(shown(1), json!(["zonos", false, false, true, 60.0, false]));
+    sleep(Duration::from_millis(300)).await;
+    assert!(b.log_of("zonos").is_empty(), "asking doesn't load a model");
+
+    let set = [("qwen", "max_reference_seconds = 12.5"), ("zonos", "max_reference_seconds = 45")];
+    let b = Bench::start(&set, json!({})).await;
+    b.loaded().await;
+    let models = b.json("/v1/models").await["data"].clone();
+    assert_eq!(models[0]["loaded"], true);
+    assert_eq!(models[0]["max_reference_seconds"], 12.5);
+    assert_eq!(models[1]["max_reference_seconds"], 45.0);
+}
+
+#[tokio::test]
+async fn a_voice_can_be_for_zonos() {
+    let b = Bench::start(&[("qwen", ""), ("zonos", "")], json!({})).await;
+    b.loaded().await;
+    let voice = |name: &str, seconds: f64, model: &str| {
+        b.add(json!({"name": name, "ref_text": "x", "wav_b64": recording(seconds), "default_model": model}))
+    };
+
+    // It fits both, and the choice decides who speaks.
+    assert_eq!(voice("mary", 4.0, "zonos").await.status(), 200);
+    let mary = json!([{"name": "mary", "kind": "registered", "models": ["qwen", "zonos"], "default_model": "zonos"}]);
+    assert_eq!(b.json("/v1/audio/voices").await["voices"], mary);
+    let saved = std::fs::read_to_string(b.path("data/voices/mary/voice.json")).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&saved).unwrap()["default_model"], "zonos");
+    let spoken = b.say(json!({"voice": "mary", "input": "Hello."})).send().await.unwrap();
+    assert_eq!(spoken.status(), 200);
+    spoken.bytes().await.unwrap();
+    assert_eq!((b.logged("speak"), count(&b.log_of("zonos"), "speak")), (0, 1));
+
+    // A choice that can't work is refused, also when another model could use the recording.
+    let why = problem(voice("john", 45.0, "qwen").await, 400).await;
+    assert!(why.contains("qwen") && why.contains("45 seconds long") && why.contains("at most 30"), "{why}");
+    let silent = json!({"name": "john", "wav_b64": recording(4.0), "default_model": "qwen"});
+    assert!(problem(b.add(silent).await, 400).await.contains("ref_text"));
+    assert!(problem(voice("john", 4.0, "nobody").await, 404).await.contains("there is: qwen, zonos"));
+    // Nor does it touch the voice that has the name already.
+    problem(voice("mary", 45.0, "qwen").await, 400).await;
+    assert_eq!(b.json("/v1/audio/voices").await["voices"], mary);
+    assert_eq!(std::fs::read_to_string(b.path("data/voices/mary/voice.json")).unwrap(), saved);
+    assert!(!b.path("data/voices/john").exists());
+}
+
+#[tokio::test]
 async fn speech_isnt_stopped_for_being_long() {
     let b = Bench::start(&[("zonos", "idle_stop_seconds = 1")], json!({"gap_ms": 200})).await;
     b.add_duke().await;
