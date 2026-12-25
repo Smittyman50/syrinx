@@ -19,7 +19,7 @@ use tracing_subscriber::{EnvFilter, Layer};
 
 /// A speech server that runs text-to-speech engines behind one OpenAI-style API
 #[derive(Parser)]
-#[command(version)]
+#[command(version = syrinx::VERSION)]
 struct Cli {
     /// The config file
     #[arg(long, short, global = true, env = "SYRINX_CONFIG", default_value = "syrinx.toml")]

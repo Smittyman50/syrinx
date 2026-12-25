@@ -142,12 +142,7 @@ async fn run(host: &Arc<Host>, text: &str, listener: TcpListener, stop: &Cancell
     let stop_engines = CancellationToken::new();
     let running: Vec<_> =
         engines.iter().map(|e| tokio::spawn(e.clone().run(library.clone(), stop_engines.clone()))).collect();
-    tracing::info!(
-        "syrinx {} listens on {} with {} voices",
-        env!("CARGO_PKG_VERSION"),
-        listener.local_addr()?,
-        voices.len()
-    );
+    tracing::info!("syrinx {} listens on {} with {} voices", crate::VERSION, listener.local_addr()?, voices.len());
 
     let app = Arc::new(App {
         config: config.server,

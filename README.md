@@ -140,6 +140,8 @@ The tests start a stand-in for the engines ([examples/fake-tts-server.rs](exampl
 
 On Windows, Rust needs a linker: Microsoft's C++ Build Tools, or with the `x86_64-pc-windows-gnu` toolchain a complete MinGW-w64 such as `winget install BrechtSanders.WinLibs.POSIX.MSVCRT`.
 
+**A release** is a commit with a tag. Put the number in `Cargo.toml`, commit, and tag that commit with a `v` before it, such as `v0.1.0`. Then run `check-release.sh`: only a build of exactly that commit calls itself `0.1.0`, on the dashboard, in the log and with `syrinx --version`. Any other build adds its commit, as in `0.1.0+2fb57bc`, and `.changed` if the code had changes that weren't committed.
+
 **A new engine** needs an adapter: a file like [src/adapters/qwentts.rs](src/adapters/qwentts.rs) that says how to start the engine, how to tell that it's ready, how to prepare a recording for it and how to ask it to speak. Add it to `build` in [src/adapters/mod.rs](src/adapters/mod.rs). If the engine makes another kind of sound, the adapter turns it into 24 kHz, 16-bit, mono.
 
 | | |

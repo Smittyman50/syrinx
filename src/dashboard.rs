@@ -95,7 +95,7 @@ async fn data(
     let requests = host.stats.since(since.map_or(0, |Query(s)| s.after));
     let body = json!({
         "admin": admin,
-        "version": env!("CARGO_PKG_VERSION"),
+        "version": crate::VERSION,
         "started": app.started,
         "now": jiff::Timestamp::now(),
         "counting_since": host.stats.since,

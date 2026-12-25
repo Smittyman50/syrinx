@@ -461,6 +461,7 @@ async fn the_dashboard() {
     let data = async |after: u64| look(&key, after).await.unwrap().json::<Value>().await.unwrap();
 
     let before = data(0).await;
+    assert_eq!(before["version"], syrinx::VERSION);
     assert_eq!(before["requests"]["recent"], json!([]));
     let (qwen, zonos) = (&before["engines"][0], &before["engines"][1]);
     assert_eq!((&qwen["status"]["state"], &qwen["status"]["voices"]), (&json!("ready"), &json!(1)));
