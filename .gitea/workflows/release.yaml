@@ -1,0 +1,58 @@
+# Makes a release when you push a version tag: tests and builds the programs for Linux and
+# Windows, and puts them on a release page here on Gitea and, if you set it up, on GitHub, with
+# that version's section of CHANGELOG.md as the notes. See README.md, "A release".
+#
+# It runs on a Gitea runner in host mode that has git, Docker with buildx, Node and python3.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:   # Actions -> Release -> Run workflow: makes one tag's pages, or makes them again
+    inputs:
+      tag:
+        description: The release tag, for example v0.2.0
+        required: true
+
+env:
+  RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+
+jobs:
+  release:
+    if: ${{ github.repository == 'smittyman/syrinx' }}   # copies have no such runner
+    runs-on: [linux, host, docker]
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    steps:
+      - name: Get the code at the tag
+        uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          fetch-depth: 0
+          persist-credentials: false   # .git goes into the build, and the token shouldn't
+
+      # The release tools come from the commit this workflow came from, so that a run by hand
+      # can use a repaired one for an older tag.
+      - name: Check the version and the notes
+        run: |
+          set -euo pipefail
+          mkdir -p .release
+          git archive "$GITHUB_SHA" deploy/release | tar -x -C .release
+          python3 .release/deploy/release/publish_release.py --check
+
+      - name: Test and build
+        run: |
+          set -euo pipefail
+          docker buildx build --builder default --progress plain \
+            -f .release/deploy/release/Dockerfile --output type=local,dest=.release/files .
+          ls -l .release/files
+
+      - name: Publish the release pages
+        env:
+          GITEA_URL: ${{ github.server_url }}
+          GITEA_REPO: ${{ github.repository }}
+          GITEA_TOKEN: ${{ secrets.GITEA_TOKEN }}            # made by Gitea for this job
+          GITHUB_REPO: ${{ vars.RELEASE_GITHUB_REPO }}       # owner/name; empty = Gitea only
+          GITHUB_TOKEN: ${{ secrets.RELEASE_GITHUB_TOKEN }}
+        run: python3 .release/deploy/release/publish_release.py --files .release/files

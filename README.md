@@ -140,7 +140,17 @@ The tests start a stand-in for the engines ([examples/fake-tts-server.rs](exampl
 
 On Windows, Rust needs a linker: Microsoft's C++ Build Tools, or with the `x86_64-pc-windows-gnu` toolchain a complete MinGW-w64 such as `winget install BrechtSanders.WinLibs.POSIX.MSVCRT`.
 
-**A release** is a commit with a tag. Put the number in `Cargo.toml`, commit, and tag that commit with a `v` before it, such as `v0.1.0`. Then run `check-release.sh`: only a build of exactly that commit calls itself `0.1.0`, on the dashboard, in the log and with `syrinx --version`. Any other build adds its commit, as in `0.1.0+2fb57bc`, and `.changed` if the code had changes that weren't committed.
+**A release** is a commit with a tag:
+
+1. Put the new number in `Cargo.toml`, and in `CHANGELOG.md` rename **Unreleased** to it, such as `## 0.2.0 (2027-01-31)`.
+2. Run `sh scripts/check-release.sh`. It's the only thing that tests the Windows program.
+3. Commit both files and `Cargo.lock`, tag that commit with a `v` before the number, such as `v0.2.0`, and push the commit and the tag.
+
+The [release workflow](.gitea/workflows/release.yaml) then runs the tests on Linux, builds both programs and puts them on a release page on Gitea and on GitHub, with the notes from `CHANGELOG.md`. Nothing is published if a test fails, or if the tag, `Cargo.toml` and `CHANGELOG.md` don't name the same version. **Actions → Release → Run workflow** does it again for a tag you name, for example after a new token. It needs a runner with Docker.
+
+For GitHub it also needs a push mirror to the repository there and, in Gitea under **Settings → Actions**, the variable `RELEASE_GITHUB_REPO` with that repository, such as `your-name/syrinx`, and the secret `RELEASE_GITHUB_TOKEN`: a fine-grained GitHub token for only that repository, with **Contents: Read and write**. Without the variable there is only a page on Gitea. To move to another repository, change all three.
+
+Only a build of exactly the tagged commit calls itself `0.2.0`, on the dashboard, in the log and with `syrinx --version`. Any other build adds its commit, as in `0.2.0+2fb57bc`, and `.changed` if the code had changes that weren't committed.
 
 **A new engine** needs an adapter: a file like [src/adapters/qwentts.rs](src/adapters/qwentts.rs) that says how to start the engine, how to tell that it's ready, how to prepare a recording for it and how to ask it to speak. Add it to `build` in [src/adapters/mod.rs](src/adapters/mod.rs). If the engine makes another kind of sound, the adapter turns it into 24 kHz, 16-bit, mono.
 
