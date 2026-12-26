@@ -2,7 +2,7 @@
 
 What changed in each release of Syrinx. A release page gets its notes from here.
 
-## Unreleased
+## 0.1.1 (2026-12-26)
 
 - `GET /v1/models` says how long a recording each model can make a voice from, and whether it needs what is said in it
 - The dashboard shows memory in GiB
