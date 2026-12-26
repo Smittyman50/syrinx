@@ -1,5 +1,6 @@
 //! Stands in for the engines in the tests: the same flags and answers, no model. It is qwentts.cpp's
-//! tts-server, or ZONOS3-Mini's zonos3-server when the first argument is a file, as that one wants it.
+//! tts-server, or ZONOS3-Mini's zonos3-server when the first argument is a file, as that one wants it, or
+//! parakeet.cpp's parakeet-server when it's told a number of threads.
 //!
 //! The "model" is a JSON file that says how to behave; it's read again for every request. What
 //! happens is written to a file next to it, `<model>.log`.
@@ -46,6 +47,9 @@ fn error(status: u16, message: &str) -> Response {
 async fn main() {
     if std::env::args().nth(1).is_some_and(|a| !a.starts_with("--")) {
         return zonos::main().await;
+    }
+    if std::env::args().any(|a| a == "--threads") {
+        return parakeet::main().await;
     }
     let mut args = BTreeMap::new();
     let mut words = std::env::args().skip(1);
@@ -245,5 +249,73 @@ mod zonos {
             Some((Ok::<_, std::io::Error>(p.next()?), p))
         });
         Body::from_stream(pieces).into_response()
+    }
+}
+
+mod parakeet {
+    use super::*;
+    use axum::extract::Multipart;
+
+    pub async fn main() {
+        let mut args = BTreeMap::new();
+        let mut words = std::env::args().skip(1);
+        while let Some(flag) = words.next() {
+            let known = ["--model", "--host", "--port", "--threads", "--concurrency"];
+            if !known.contains(&flag.as_str()) {
+                eprintln!("unknown arg: {flag}");
+                std::process::exit(2);
+            }
+            args.insert(flag, words.next().unwrap());
+        }
+        let fake = Arc::new(Fake { model: args["--model"].clone(), alias: String::new(), voices: Mutex::default() });
+        let device = std::env::var("PARAKEET_DEVICE").unwrap_or("best".into());
+        fake.log(&format!("start {device} {} {}", args["--threads"], std::process::id()));
+        tokio::time::sleep(Duration::from_millis(fake.control("load_ms").as_u64().unwrap_or(0))).await;
+        let app = Router::new()
+            .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
+            .route("/v1/audio/transcriptions", post(listen))
+            .layer(axum::extract::DefaultBodyLimit::max(32 << 20))
+            .with_state(fake);
+        let address = format!("{}:{}", args["--host"], args["--port"]);
+        axum::serve(tokio::net::TcpListener::bind(address).await.unwrap(), app).await.unwrap();
+    }
+
+    /// Hears "text" from the control file, unless the sound is silent.
+    async fn listen(State(fake): State<Arc<Fake>>, mut form: Multipart) -> Response {
+        let mut file = None;
+        while let Some(field) = form.next_field().await.unwrap() {
+            if field.name() == Some("file") {
+                file = Some(field.bytes().await.unwrap());
+            }
+        }
+        let Some(file) = file else { return error(400, "missing required field 'file'") };
+        let Some(sound) = file.strip_prefix(b"RIFF").and_then(|_| file.get(44..)) else {
+            return error(400, "could not decode audio; this example accepts WAV uploads only");
+        };
+        let number = |at: usize, long: usize| file[at..at + long].iter().rev().fold(0, |n, b| n << 8 | u32::from(*b));
+        let loudest = sound.as_chunks().0.iter().map(|s| i16::from_le_bytes(*s).unsigned_abs()).max().unwrap_or(0);
+        if sound.len() == 32_000 && loudest == 0 {
+            fake.log("silence"); // as Syrinx sends first of all
+            return Json(json!({"text": ""})).into_response();
+        }
+        fake.log(&format!(
+            "listen {} Hz {} bit {} channel {} bytes",
+            number(24, 4),
+            number(34, 2),
+            number(22, 2),
+            sound.len()
+        ));
+        match fake.control("listening").as_str() {
+            Some("refuse") => return error(400, "could not decode audio"),
+            Some("break") => return error(500, "internal transcription error"),
+            Some("die") => std::process::exit(3),
+            Some("hang") => std::future::pending::<()>().await,
+            _ => {}
+        }
+        tokio::time::sleep(Duration::from_millis(fake.control("listen_ms").as_u64().unwrap_or(0))).await;
+        let text = fake.control("text").as_str().unwrap_or("Are my servers up?").to_owned();
+        println!("heard: {text}"); // the real one doesn't say this, and it mustn't get into the log
+        fake.log("listened");
+        Json(json!({"text": if loudest < 50 { String::new() } else { format!(" {text}") }})).into_response()
     }
 }

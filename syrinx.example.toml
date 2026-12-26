@@ -31,7 +31,23 @@ keep_loaded = true            # false: loaded by the first request, and stopped 
 # max_reference_seconds = 30.0
 # extra_args = []
 
-# A second model. It needs ffmpeg on this machine.
+# A model that listens: it turns recordings into text. It needs ffmpeg on this machine.
+# [engines.parakeet]
+# adapter = "parakeet"
+# program = "/opt/parakeet/parakeet-server"
+# model = "/opt/parakeet/models/tdt-0.6b-v2-q8_0.gguf"
+# device = "cpu"
+# slots = 1
+# keep_loaded = true
+# memory_gb = 1.5
+# aliases = ["whisper-1"]
+# Only for the parakeet adapter:
+# threads = 8                 # processor threads; the default is 8, or all there are if that's fewer
+# gpu_device = "CUDA0"        # for device = "gpu"
+# ffmpeg = "/usr/bin/ffmpeg"  # when it isn't on the PATH
+# extra_args = []
+
+# A second model that speaks. It needs ffmpeg on this machine.
 # [engines.zonos]
 # adapter = "zonos3"
 # program = "/opt/engines/zonos3/zonos3-server"

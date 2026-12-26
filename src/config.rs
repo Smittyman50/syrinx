@@ -26,7 +26,8 @@ pub struct ServerConfig {
     pub keys_file: Option<PathBuf>,
     #[serde(default = "yes")]
     pub require_keys: bool,
-    /// The largest request that adds a voice. Base64 makes a recording a third larger.
+    /// The largest request that brings a recording: one to turn into text, or for a voice, where base64 makes
+    /// it a third larger.
     #[serde(default = "default_upload")]
     pub max_upload_mb: usize,
     #[serde(default = "default_text")]
@@ -59,7 +60,7 @@ pub struct EngineConfig {
     pub queue_limit: usize,
     #[serde(default = "default_start")]
     pub start_timeout_seconds: u64,
-    /// An engine that makes no sound for this long is taken to be stuck, and is restarted.
+    /// An engine that makes no sound for this long, or needs longer than this for a recording, is taken to be stuck, and is restarted.
     #[serde(default = "default_stall")]
     pub stall_timeout_seconds: u64,
     #[serde(flatten)]

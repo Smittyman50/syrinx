@@ -1,5 +1,5 @@
-//! What the dashboard shows of the requests to speak: how long they took and how they ended. Never the
-//! text itself, except to an `admin`. Only in memory: the text is gone after any restart, and the rest with the
+//! What the dashboard shows of the requests to speak and to listen: how long they took and how they ended.
+//! Never the text itself, except to an `admin`. Only in memory: the text is gone after any restart, and the rest with the
 //! program.
 
 use std::collections::{BTreeMap, VecDeque};
@@ -45,6 +45,18 @@ pub struct Totals {
     pub sound_seconds: f64,
     /// Making that sound, without the waiting.
     pub speaking_ms: u64,
+    /// The recordings that were turned into text, and how long that took without the waiting.
+    pub heard_seconds: f64,
+    pub listening_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    /// Text into speech.
+    Speak,
+    /// Speech into text.
+    Listen,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -61,6 +73,7 @@ pub enum End {
 /// What a request sent, for an `admin` who opens it. Never logged, never written to a file.
 #[derive(Clone, Serialize)]
 pub struct Sent {
+    /// The text to speak, or what was heard.
     pub text: String,
     pub settings: Map<String, Value>,
 }
@@ -77,6 +90,7 @@ pub struct Request {
     pub id: u64,
     /// Counts the requests in the order they ended. 0 for one that hasn't.
     pub number: u64,
+    pub kind: Kind,
     pub at: Timestamp,
     /// The name of the API key.
     pub key: String,
@@ -99,6 +113,10 @@ pub struct Request {
     /// From when it was asked to when it ended.
     pub took_ms: Option<u64>,
     pub sound_seconds: f64,
+    /// How long the recording is that it listens to.
+    pub heard_seconds: Option<f64>,
+    /// From the start of its turn to the text.
+    pub listening_ms: Option<u64>,
     pub end: Option<End>,
     pub status: Option<u16>,
     pub problem: Option<String>,
@@ -121,13 +139,14 @@ pub struct Snapshot {
 }
 
 impl Stats {
-    pub fn begin(self: &Arc<Self>, key: &str) -> Arc<Track> {
+    pub fn begin(self: &Arc<Self>, kind: Kind, key: &str) -> Arc<Track> {
         let mut inner = self.inner.lock().unwrap();
         inner.begun += 1;
         let id = inner.begun;
         let request = Request {
             id,
             number: 0,
+            kind,
             at: Timestamp::now(),
             key: key.to_owned(),
             voice: None,
@@ -142,6 +161,8 @@ impl Stats {
             speaking_ms: None,
             took_ms: None,
             sound_seconds: 0.0,
+            heard_seconds: None,
+            listening_ms: None,
             end: None,
             status: None,
             problem: None,
@@ -227,6 +248,10 @@ impl Drop for Track {
         totals.chars += request.chars as u64;
         totals.sound_seconds += request.sound_seconds;
         totals.speaking_ms += request.speaking_ms.unwrap_or(0);
+        if let Some(took) = request.listening_ms {
+            totals.heard_seconds += request.heard_seconds.unwrap_or(0.0);
+            totals.listening_ms += took;
+        }
         inner.recent.push_back(request);
         if inner.recent.len() > KEEP {
             inner.recent.pop_front();
@@ -241,7 +266,7 @@ mod tests {
     #[test]
     fn requests_are_kept_in_the_order_they_end() {
         let stats = Arc::new(Stats::default());
-        let (a, b) = (stats.begin("a"), stats.begin("b"));
+        let (a, b) = (stats.begin(Kind::Speak, "a"), stats.begin(Kind::Listen, "b"));
         b.end(End::Failed, Some(&"x".repeat(1000)));
         b.end(End::Done, None);
         assert_eq!(stats.since(0).active.len(), 2);
@@ -267,7 +292,7 @@ mod tests {
     #[test]
     fn what_was_sent_is_kept_apart() {
         let stats = Arc::new(Stats::default());
-        let track = stats.begin("a");
+        let track = stats.begin(Kind::Speak, "a");
         let sent = Sent { text: "secret".into(), settings: Map::new() };
         track.note(|r| r.sent = Some(Arc::new(sent)));
         assert_eq!(stats.sent(1).unwrap().text, "secret");
@@ -288,7 +313,7 @@ mod tests {
     fn old_requests_make_way() {
         let stats = Arc::new(Stats::default());
         for _ in 0..KEEP + 3 {
-            stats.begin("a");
+            stats.begin(Kind::Speak, "a");
         }
         let now = stats.since(0);
         assert_eq!((now.recent.len(), now.recent[0].number), (KEEP, 4));

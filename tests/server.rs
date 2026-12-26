@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use futures_util::StreamExt;
+use reqwest::multipart::{Form, Part};
 use reqwest::{Client, RequestBuilder, Response};
 use serde_json::{Value, json};
 use syrinx::audio::Sound;
@@ -49,9 +50,13 @@ impl Bench {
         for (id, more) in engines {
             // Off in most tests, which count what the engine is asked.
             let warm_up = if more.contains("warm_up") { "" } else { "warm_up = false" };
-            let adapter = if id.starts_with("zonos") { "zonos3" } else { "qwentts" };
+            let (adapter, codec) = match *id {
+                id if id.starts_with("zonos") => ("zonos3", "codec = 'c'"),
+                id if id.starts_with("parakeet") => ("parakeet", ""),
+                _ => ("qwentts", "codec = 'c'"),
+            };
             config += &format!(
-                "[engines.{id}]\nadapter = '{adapter}'\nprogram = '{}'\nmodel = '{id}.json'\ncodec = 'c'\n{more}\n{warm_up}\n",
+                "[engines.{id}]\nadapter = '{adapter}'\nprogram = '{}'\nmodel = '{id}.json'\n{codec}\n{more}\n{warm_up}\n",
                 fake_engine().display()
             );
             std::fs::write(dir.path().join(format!("{id}.json")), control.to_string()).unwrap();
@@ -157,6 +162,13 @@ impl Bench {
         self.http.post(format!("{}/v1/audio/speech", self.url)).bearer_auth(&self.speak).json(&body)
     }
 
+    /// Ask for the text of a recording, as Agent HQ does.
+    fn hear(&self, file: Vec<u8>, name: &str, more: &[(&'static str, &'static str)]) -> RequestBuilder {
+        let file = Part::bytes(file).file_name(name.to_owned());
+        let form = more.iter().fold(Form::new(), |f, (k, v)| f.text(*k, *v)).part("file", file);
+        self.http.post(format!("{}/v1/audio/transcriptions", self.url)).bearer_auth(&self.speak).multipart(form)
+    }
+
     async fn say_as_duke(&self) -> Response {
         self.say(json!({"model": "qwen", "voice": "duke", "input": "Hello.", "response_format": "pcm"}))
             .send()
@@ -240,6 +252,7 @@ async fn keys_are_needed_and_limited() {
             b.http.get(url("/v1/models")),
             b.http.get(url("/v1/audio/voices")),
             b.http.post(url("/v1/audio/speech")).body("{}"),
+            b.http.post(url("/v1/audio/transcriptions")).body("x"),
             b.http.post(url("/v1/audio/voices")).body("{}"),
             b.http.delete(url("/v1/audio/voices/x")),
         ]
@@ -248,7 +261,7 @@ async fn keys_are_needed_and_limited() {
     for request in requests(None).into_iter().chain(requests(Some("syr_wrong"))) {
         assert!(problem(request.send().await.unwrap(), 401).await.contains("API key"));
     }
-    for (request, status) in requests(Some(&b.speak)).into_iter().zip([200, 200, 400, 403, 403]) {
+    for (request, status) in requests(Some(&b.speak)).into_iter().zip([200, 200, 400, 400, 403, 403]) {
         assert_eq!(request.send().await.unwrap().status(), status);
     }
 
@@ -976,5 +989,323 @@ async fn again(b: &Bench, key: &str, before: &Value) -> Value {
         if data["started"] != before["started"] {
             return data;
         }
+    }
+}
+
+// --------------------------------------------------------------------- listening
+
+const LISTENER: (&str, &str) = ("parakeet", "device = 'cpu'\nthreads = 3\naliases = ['whisper-1']");
+const AS_AGENT_HQ: [(&str, &str); 3] =
+    [("model", "parakeet"), ("response_format", "json"), ("prompt", "Duke, Scarlett, Snake Eyes.")];
+
+/// A tone, or silence, in the format that belongs to this kind of file. Made by ffmpeg, which has to be
+/// installed: Syrinx needs it for this too.
+fn sound_file(name: &str, seconds: f64, loud: bool) -> Vec<u8> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(name);
+    let source = if loud { "sine=frequency=440:sample_rate=48000" } else { "anullsrc=r=48000:cl=stereo" };
+    let mut ffmpeg = Command::new("ffmpeg");
+    ffmpeg.args(["-v", "error", "-f", "lavfi", "-i", source, "-t", &seconds.to_string(), "-ac", "2"]);
+    match name.rsplit_once('.').unwrap().1 {
+        "webm" | "ogg" => ffmpeg.args(["-c:a", "libopus"]),
+        "mp4" => ffmpeg.args(["-c:a", "aac"]),
+        _ => &mut ffmpeg,
+    };
+    let out = ffmpeg.arg(&path).output().expect("these tests need ffmpeg");
+    assert!(out.status.success(), "{name}: {}", String::from_utf8_lossy(&out.stderr));
+    std::fs::read(path).unwrap()
+}
+
+fn listened(b: &Bench, start: &str) -> usize {
+    count(&b.log_of("parakeet"), start)
+}
+
+#[tokio::test]
+async fn listens_as_agent_hq_asks() {
+    let b = Bench::start(&[("qwen", ""), LISTENER], json!({})).await;
+    b.loaded().await;
+    b.until_loaded("parakeet", true).await;
+    assert!(b.log_of("parakeet")[0].starts_with("start cpu 3 "));
+    let models = b.json("/v1/models").await["data"].clone();
+    let shown =
+        |i: usize| json!([models[i]["id"], models[i]["default"], models[i]["can_transcribe"], models[i]["can_clone"]]);
+    assert_eq!(shown(0), json!(["qwen", true, false, true]));
+    assert_eq!(shown(1), json!(["parakeet", false, true, false]));
+    assert_eq!(models[1]["max_reference_seconds"], Value::Null);
+
+    // Whatever it is recorded as, the engine gets the same. Its length can differ a little: codecs add some.
+    for name in ["a.wav", "a.webm", "a.ogg", "a.mp4"] {
+        let answer = b.hear(sound_file(name, 2.0, true), name, &AS_AGENT_HQ).send().await.unwrap();
+        assert_eq!(answer.status(), 200, "{name}");
+        assert_eq!(answer.json::<Value>().await.unwrap(), json!({"text": "Are my servers up?"}), "{name}");
+        let got = b.log_of("parakeet").into_iter().rfind(|l| l.starts_with("listen ")).unwrap();
+        let bytes: i32 =
+            got.strip_prefix("listen 16000 Hz 16 bit 1 channel ").unwrap().split(' ').next().unwrap().parse().unwrap();
+        assert!((bytes - 64_000).abs() < 4_000, "{name}: {got}");
+    }
+    // Nobody spoke. A recording with nothing in it at all isn't even passed on.
+    let silent = b.hear(sound_file("a.webm", 1.0, false), "a.webm", &AS_AGENT_HQ).send().await.unwrap();
+    assert_eq!((silent.status().as_u16(), silent.json::<Value>().await.unwrap()), (200, json!({"text": ""})));
+    let before = listened(&b, "listen ");
+    let nothing = Sound { rate: 16_000, samples: vec![] }.to_wav();
+    let nothing = b.hear(nothing, "a.wav", &AS_AGENT_HQ).send().await.unwrap();
+    assert_eq!((nothing.status().as_u16(), nothing.json::<Value>().await.unwrap()), (200, json!({"text": ""})));
+    assert_eq!(listened(&b, "listen "), before);
+
+    // A long one goes to the engine in pieces, and comes back as one text.
+    let long = b.hear(sound_file("a.ogg", 65.0, true), "a.ogg", &AS_AGENT_HQ).send().await.unwrap();
+    assert_eq!(long.json::<Value>().await.unwrap(), json!({"text": (["Are my servers up?"; 3].join(" "))}));
+    assert_eq!(listened(&b, "listen "), before + 3);
+
+    // As other clients ask: with an alias or no model, for plain text, with fields it has no use for.
+    let wav = sound_file("a.wav", 1.0, true);
+    let plain = [("model", "WHISPER-1"), ("response_format", "text"), ("temperature", "0"), ("language", "en")];
+    let plain = b.hear(wav.clone(), "a.wav", &plain).send().await.unwrap();
+    assert!(plain.headers()["content-type"].to_str().unwrap().starts_with("text/plain"));
+    assert_eq!(plain.text().await.unwrap(), "Are my servers up?\n");
+    assert_eq!(b.hear(wav, "a.wav", &[]).send().await.unwrap().status(), 200);
+}
+
+#[tokio::test]
+async fn a_model_that_listens_never_speaks() {
+    let b = Bench::start(&[("qwen", ""), LISTENER, ("zonos", "idle_stop_seconds = 60")], json!({})).await;
+    b.loaded().await;
+    b.until_loaded("parakeet", true).await;
+    b.add_duke().await;
+    assert_eq!(b.json("/v1/audio/voices").await["voices"][0]["models"], json!(["qwen", "zonos"]));
+    for model in ["parakeet", "whisper-1"] {
+        let asked = b.say(json!({"voice": "duke", "input": "x", "model": model})).send().await.unwrap();
+        let why = problem(asked, 400).await;
+        assert!(why.contains("listens and doesn't speak") && why.contains("it works with: qwen, zonos"), "{why}");
+    }
+    let own = json!({"name": "mary", "ref_text": "x", "wav_b64": recording(4.0), "default_model": "parakeet"});
+    assert!(problem(b.add(own).await, 400).await.contains("can't be this voice's default model"));
+    // One that no model can use doesn't blame the one that listens.
+    let long = problem(b.add(json!({"name": "mary", "ref_text": "x", "wav_b64": recording(70.0)})).await, 400).await;
+    assert!(long.contains("zonos") && !long.contains("parakeet"), "{long}");
+    assert_eq!(b.log_of("parakeet").len(), 2, "it was only started: {:?}", b.log_of("parakeet"));
+
+    let wav = sound_file("a.wav", 1.0, true);
+    let why = problem(b.hear(wav.clone(), "a.wav", &[("model", "qwen")]).send().await.unwrap(), 400).await;
+    assert!(why.contains("can't turn speech into text") && why.contains("use: parakeet"), "{why}");
+    problem(b.hear(wav.clone(), "a.wav", &[("model", "nobody")]).send().await.unwrap(), 404).await;
+
+    // It can't be the default, and a server without one says so.
+    let config = std::fs::read_to_string(b.path("syrinx.toml")).unwrap();
+    std::fs::write(b.path("wrong.toml"), config.replace("default_engine = 'qwen'", "default_engine = 'parakeet'"))
+        .unwrap();
+    let check = Command::new(program()).arg("--config").arg(b.path("wrong.toml")).arg("check").output().unwrap();
+    assert!(
+        !check.status.success() && String::from_utf8_lossy(&check.stderr).contains("has to be a model that speaks")
+    );
+    let check = Command::new(program()).arg("--config").arg(b.path("syrinx.toml")).arg("check").output().unwrap();
+    let said = String::from_utf8_lossy(&check.stdout).into_owned();
+    assert!(check.status.success() && said.contains("parakeet: ffmpeg works"), "{said}");
+    let deaf = Bench::start(&[("qwen", "")], json!({})).await;
+    problem(deaf.hear(wav, "a.wav", &[]).send().await.unwrap(), 404).await;
+}
+
+#[tokio::test]
+async fn recordings_that_make_no_sense_are_refused() {
+    let b = Bench::start(&[("qwen", ""), LISTENER], json!({})).await;
+    b.until_loaded("parakeet", true).await;
+    let wav = sound_file("a.wav", 1.0, true);
+    let refused = async |file: &[u8], more: &[(&'static str, &'static str)], status| {
+        problem(b.hear(file.to_vec(), "a.webm", more).send().await.unwrap(), status).await
+    };
+    for not_sound in [&b"This isn't sound."[..], b"", &wav[..20]] {
+        assert!(refused(not_sound, &AS_AGENT_HQ, 400).await.contains("isn't sound"));
+    }
+    // ffmpeg would follow these to other files on the server.
+    let there = b.path("there.wav");
+    std::fs::write(&there, &wav).unwrap();
+    let there = there.display().to_string().replace('\\', "/");
+    let playlist = format!("#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nfile:{there}\n#EXT-X-ENDLIST\n");
+    let list = format!("ffconcat version 1.0\nfile 'file:{there}'\n");
+    for sly in [playlist, list] {
+        refused(sly.as_bytes(), &AS_AGENT_HQ, 400).await;
+    }
+    assert_eq!(listened(&b, "listen "), 0);
+
+    assert!(refused(&wav, &[("response_format", "srt")], 400).await.contains("json or text"));
+    let bare = b.http.post(format!("{}/v1/audio/transcriptions", b.url)).bearer_auth(&b.speak);
+    let form = Form::new().text("model", "parakeet");
+    let missing = bare.try_clone().unwrap().multipart(form).send().await.unwrap();
+    assert!(problem(missing, 400).await.contains("'file'"));
+    assert!(problem(bare.json(&json!({"model": "parakeet"})).send().await.unwrap(), 400).await.contains("form-data"));
+    // Longer than it listens to: said, and not cut short in silence.
+    let long = Sound { rate: 8_000, samples: vec![0; 8_000 * 601] }.to_wav();
+    assert!(refused(&long, &AS_AGENT_HQ, 413).await.contains("10 minutes"));
+    let just = Sound { rate: 8_000, samples: vec![0; 8_000 * 600] }.to_wav();
+    assert_eq!(b.hear(just, "a.wav", &AS_AGENT_HQ).send().await.unwrap().status(), 200);
+}
+
+#[tokio::test]
+async fn a_recording_can_be_too_large() {
+    let mut b = Bench::start(&[("qwen", ""), LISTENER], json!({})).await;
+    b.stop().await;
+    let config = std::fs::read_to_string(b.path("syrinx.toml")).unwrap();
+    std::fs::write(b.path("syrinx.toml"), config.replace("[server]", "[server]\nmax_upload_mb = 1")).unwrap();
+    b.serve().await;
+    let large = Sound { rate: 16_000, samples: vec![0; 510_000] }.to_wav();
+    assert!(problem(b.hear(large, "a.wav", &AS_AGENT_HQ).send().await.unwrap(), 413).await.contains("larger than"));
+}
+
+#[tokio::test]
+async fn failures_to_listen_have_the_status_agent_hq_expects() {
+    let engine = ("parakeet", "queue_limit = 1\nstall_timeout_seconds = 2");
+    let b = Bench::start(&[("qwen", ""), engine], json!({"load_ms": 500})).await;
+    let wav = sound_file("a.wav", 1.0, true);
+    let hear = || b.hear(wav.clone(), "a.wav", &AS_AGENT_HQ).send();
+    let control = |v: Value| std::fs::write(b.path("parakeet.json"), v.to_string()).unwrap();
+    // One that is loading is waited for.
+    assert_eq!(hear().await.unwrap().status(), 200);
+
+    // The engine's 400 is no fault of the client: with that, Agent HQ would send nothing but WAV from then on.
+    for mode in ["refuse", "break"] {
+        control(json!({"listening": mode}));
+        assert!(problem(hear().await.unwrap(), 502).await.contains("parakeet couldn't do it"), "{mode}");
+    }
+    for (n, mode) in ["die", "hang"].into_iter().enumerate() {
+        control(json!({"listening": mode}));
+        problem(hear().await.unwrap(), 502).await;
+        control(json!({}));
+        b.until("a new start", |b| listened(b, "start") == n + 2).await;
+        assert_eq!(hear().await.unwrap().status(), 200, "after {mode}");
+    }
+
+    // One at a time, one more waits, and a third is told to come back.
+    control(json!({"listen_ms": 1500}));
+    let before = listened(&b, "listen ");
+    let first = tokio::spawn(hear());
+    b.until("it listens", |b| listened(b, "listen ") == before + 1).await;
+    let second = tokio::spawn(hear());
+    sleep(Duration::from_millis(300)).await;
+    let third = hear().await.unwrap();
+    assert!(third.headers()["retry-after"].to_str().unwrap().parse::<u32>().is_ok());
+    assert!(problem(third, 503).await.contains("waiting"));
+    // Whoever hangs up gives the turn to the next.
+    first.abort();
+    assert_eq!(second.await.unwrap().unwrap().status(), 200);
+}
+
+#[tokio::test]
+async fn a_listener_that_wont_load_says_when_to_come_back() {
+    let b = Bench::start(&[("qwen", ""), ("parakeet", "keep_loaded = false\nmemory_gb = 1000000.0")], json!({})).await;
+    let refused = b.hear(sound_file("a.wav", 1.0, true), "a.wav", &AS_AGENT_HQ).send().await.unwrap();
+    assert!(refused.headers().contains_key("retry-after"));
+    assert!(problem(refused, 503).await.contains("GB of memory"));
+    assert!(b.log_of("parakeet").is_empty());
+}
+
+#[tokio::test]
+async fn speaks_and_listens_at_the_same_time() {
+    let b = Bench::start(&[("qwen", ""), LISTENER], json!({"gap_ms": 200, "listen_ms": 400})).await;
+    b.loaded().await;
+    b.until_loaded("parakeet", true).await;
+    b.add_duke().await;
+    let wav = sound_file("a.wav", 1.0, true);
+    let begun = Instant::now();
+    let (said, heard) = tokio::join!(async { b.say_as_duke().await.bytes().await.unwrap().len() }, async {
+        b.hear(wav, "a.wav", &AS_AGENT_HQ).send().await.unwrap().json::<Value>().await.unwrap()
+    });
+    assert_eq!((said, &heard["text"]), (10_000, &json!("Are my servers up?")));
+    assert!(begun.elapsed() < Duration::from_millis(1_190), "they don't wait for each other: {:?}", begun.elapsed());
+}
+
+#[tokio::test]
+async fn the_dashboard_shows_listening_as_its_own_kind() {
+    let b = Bench::start(&[("qwen", ""), LISTENER], json!({"text": "Meet me at noon."})).await;
+    let keys = KeyStore::open(&b.path("data/keys.json")).unwrap();
+    let admin = keys.add("admin", &[Permission::Admin]).unwrap();
+    let look = keys.add("look", &[Permission::ViewDashboard]).unwrap();
+    b.until_loaded("parakeet", true).await;
+    let wav = sound_file("a.wav", 2.0, true);
+    assert_eq!(b.hear(wav, "a.wav", &AS_AGENT_HQ).send().await.unwrap().status(), 200);
+    b.hear(b"x".to_vec(), "a.wav", &AS_AGENT_HQ).send().await.unwrap();
+
+    let (_, data) = call(&b, "GET", "data", &look, json!({})).await;
+    assert_eq!(data["engines"][1]["status"]["voices"], Value::Null);
+    let (heard, refused) = (&data["requests"]["recent"][0], &data["requests"]["recent"][1]);
+    assert_eq!((&heard["kind"], &heard["end"], &heard["status"]), (&json!("listen"), &json!("done"), &json!(200)));
+    assert_eq!((&heard["heard_seconds"], &heard["sound_seconds"]), (&json!(2.0), &json!(0.0)));
+    assert!(heard["listening_ms"].is_u64() && heard["waited_ms"].is_u64() && heard["first_sound_ms"].is_null());
+    assert_eq!(heard["settings"]["prompt"], "27 characters, not kept");
+    assert_eq!((&refused["end"], &refused["status"]), (&json!("refused"), &json!(400)));
+    let totals = &data["requests"]["totals"];
+    assert_eq!((&totals["heard_seconds"], &totals["sound_seconds"]), (&json!(2.0), &json!(0.0)));
+
+    let path = format!("requests/{}", heard["id"]);
+    let (status, sent) = call(&b, "GET", &path, &admin, json!({})).await;
+    assert_eq!(
+        (status, &sent["text"], &sent["settings"]["prompt"]),
+        (200, &json!("Meet me at noon."), &json!("Duke, Scarlett, Snake Eyes."))
+    );
+    assert_eq!(call(&b, "GET", &path, &look, json!({})).await.0, 403);
+    for path in ["data", "logs"] {
+        let (_, all) = call(&b, "GET", path, &admin, json!({})).await;
+        assert!(!all.to_string().contains("noon") && !all.to_string().contains("Snake"), "{path}: {all}");
+    }
+}
+
+/// The program itself, with its own folder for temporary files: what it leaves there, and what it logs.
+#[tokio::test]
+async fn nothing_of_a_recording_stays_behind() {
+    let mut b = Bench::start(&[("qwen", ""), LISTENER], json!({"text": "Confidential words."})).await;
+    b.stop().await;
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let config = std::fs::read_to_string(b.path("syrinx.toml")).unwrap();
+    std::fs::write(b.path("syrinx.toml"), config.replace("127.0.0.1:0", &format!("127.0.0.1:{port}"))).unwrap();
+    b.url = format!("http://127.0.0.1:{port}");
+    let (temporary, log) = (b.path("temporary"), b.path("server.log"));
+    std::fs::create_dir(&temporary).unwrap();
+    let mut server = Command::new(program());
+    server.arg("--config").arg(b.path("syrinx.toml")).arg("serve").env("RUST_LOG", "debug").env("NO_COLOR", "1");
+    for name in ["TMPDIR", "TEMP", "TMP"] {
+        server.env(name, &temporary);
+    }
+    let mut server = server.stdout(std::fs::File::create(&log).unwrap()).spawn().unwrap();
+    let begun = Instant::now();
+    while b.http.get(format!("{}/health", b.url)).send().await.is_err() {
+        assert!(begun.elapsed() < Duration::from_secs(20));
+        sleep(Duration::from_millis(50)).await;
+    }
+    b.until_loaded("parakeet", true).await;
+    let files = || std::fs::read_dir(&temporary).unwrap().count();
+    let webm = sound_file("a.webm", 2.0, true);
+    let hear = |file: Vec<u8>| b.hear(file, "my secret name.webm", &AS_AGENT_HQ).send();
+
+    let heard = hear(webm.clone()).await.unwrap();
+    assert_eq!((heard.json::<Value>().await.unwrap(), files()), (json!({"text": "Confidential words."}), 0));
+    problem(hear(b"private".repeat(1000)).await.unwrap(), 400).await;
+    assert_eq!(files(), 0, "after a failure");
+
+    // One hangs up while it's listened to, one while it waits, and one while it is still sending.
+    std::fs::write(b.path("parakeet.json"), json!({"listen_ms": 60_000}).to_string()).unwrap();
+    let before = listened(&b, "listen ");
+    let first = tokio::spawn(hear(webm.clone()));
+    b.until("it listens", |b| listened(b, "listen ") == before + 1).await;
+    let second = tokio::spawn(hear(webm.clone()));
+    b.until("the next one waits", |_| files() == 1).await;
+    let (piece, slow) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(1);
+    let slow = futures_util::stream::unfold(slow, |mut s| async move { Some((s.recv().await?, s)) });
+    let body = reqwest::Body::wrap_stream(slow);
+    let half = b.http.post(format!("{}/v1/audio/transcriptions", b.url)).bearer_auth(&b.speak).body(body);
+    let third = tokio::spawn(half.header("content-type", "multipart/form-data; boundary=x").send());
+    let start = "--x\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a\"\r\n\r\n";
+    piece.send(Ok(start.as_bytes().to_vec())).await.unwrap();
+    piece.send(Ok(vec![7; 100_000])).await.unwrap();
+    b.until("half a file", |_| files() == 2).await;
+    for request in [third, second, first] {
+        request.abort();
+    }
+    b.until("the files are gone", |_| files() == 0).await;
+
+    server.kill().unwrap();
+    server.wait().unwrap();
+    let log = std::fs::read_to_string(&log).unwrap();
+    assert!(log.contains("listened to 2.0 s of sound"), "{log}");
+    for secret in ["Confidential", "Snake Eyes", "secret name", "private", "RIFF"] {
+        assert!(!log.contains(secret), "{secret:?} is in the log");
     }
 }

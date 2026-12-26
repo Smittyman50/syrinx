@@ -74,8 +74,12 @@ function clock(t, long) {
   return today ? time : `${d.toLocaleDateString([], { month: 'short', day: 'numeric' })}, ${time}`;
 }
 
-// How fast sound was made, from the start of its turn. Too little sound says nothing.
+// How fast sound was made, from the start of its turn. Too little sound says nothing. A request that listens
+// makes none, so it's in none of the numbers and charts about speaking.
 const speed = (r) => r.speaking_ms > 0 && r.sound_seconds >= 0.1 ? r.sound_seconds * 1000 / r.speaking_ms : null;
+const listens = (r) => r.kind === 'listen';
+// Seconds of a recording heard in each second.
+const hearing = (r) => r.listening_ms > 0 && r.heard_seconds >= 0.1 ? r.heard_seconds * 1000 / r.listening_ms : null;
 
 function median(list) {
   if (!list.length) return null;
@@ -87,7 +91,7 @@ function median(list) {
 const state = (icon, kind, text) => make('span', { className: `state ${kind}`, 'data-icon': icon }, text);
 const ENDS = {
   done: ['✓', 'good', 'Done'],
-  left: ['–', '', 'Listener left'],
+  left: ['–', '', 'Client left'],
   refused: ['!', 'warning', 'Refused'],
   failed: ['✕', 'critical', 'Failed'],
 };
@@ -365,19 +369,18 @@ function control(engines) {
 
 function busy(data) {
   const active = data.requests.active;
-  if (!active.length) return [make('span', { className: 'quiet' }, 'Queue empty · nothing is being spoken')];
+  if (!active.length) return [make('span', { className: 'quiet' }, 'Queue empty · nothing is being spoken or listened to')];
   const row = (r) => {
-    const doing = r.first_sound_ms !== null ? state('●', 'good', 'Speaking')
-      : r.waited_ms !== null ? state('◌', 'busy', 'Starting to speak') : state('…', '', 'Waiting');
+    const doing = state(...nowDoing(r));
     const age = (now - Date.parse(r.at)) / 1000;
     const cells = [doing, r.key, r.voice ?? none, r.model ?? none];
     return opens(r, ...cells.map((c) => make('td', {}, c)),
-      make('td', { className: 'n' }, r.chars.toLocaleString()),
+      make('td', { className: 'n' }, listens(r) ? none : r.chars.toLocaleString()),
       make('td', { className: 'n' }, span(Math.max(0, age))),
-      make('td', { className: 'n' }, r.sound_seconds ? span(r.sound_seconds) : none));
+      make('td', { className: 'n' }, sound(r) ? span(sound(r)) : none));
   };
   const head = ['Doing', 'Key', 'Voice', 'Model'].map((t) => make('th', {}, t))
-    .concat(['Characters', 'Asked', 'Sound so far'].map((t) => make('th', { className: 'n' }, t)));
+    .concat(['Characters', 'Asked', 'Sound'].map((t) => make('th', { className: 'n' }, t)));
   return [make('div', { className: 'scroll' },
     make('table', { className: 'rows' }, make('thead', {}, make('tr', {}, ...head)), make('tbody', {}, ...active.map(row))))];
 }
@@ -497,7 +500,8 @@ const latency = (r) => r.first_sound_ms === null ? null : r.first_sound_ms / 100
 const open = (r) => { location.hash = `#/requests/${r.id}`; };
 
 function hero() {
-  const speaking = latest.requests.active.filter((r) => speed(r) !== null);
+  const active = latest.requests.active;
+  const speaking = active.filter((r) => speed(r) !== null);
   const live = speaking[speaking.length - 1];
   const spoke = done.filter((r) => speed(r) !== null);
   const r = live ?? spoke[spoke.length - 1];
@@ -505,8 +509,9 @@ function hero() {
   $('fast-big').textContent = r ? speed(r).toFixed(2) : none;
   $('soon-big').textContent = r ? latency(r).toFixed(2) : none;
   $('long-big').textContent = r ? r.sound_seconds.toFixed(1) : none;
-  const waiting = latest.requests.active.length - speaking.length;
-  $('fast-facts').textContent = r ? `${r.model} · ${r.voice} · ${speaking.length ? `${speaking.length} speaking` : 'idle'}${waiting ? ` · ${waiting} waiting` : ''}` : 'Nothing has been spoken yet';
+  const listening = active.filter((r) => listens(r) && r.waited_ms !== null).length;
+  const waiting = active.length - speaking.length - listening;
+  $('fast-facts').textContent = r ? `${r.model} · ${r.voice} · ${speaking.length ? `${speaking.length} speaking` : listening ? '' : 'idle'}${listening ? `${speaking.length ? ' · ' : ''}${listening} listening` : ''}${waiting ? ` · ${waiting} waiting` : ''}` : 'Nothing has been spoken yet';
   $('soon-facts').textContent = r ? `of which ${seconds(r.waited_ms)} waiting for its turn` : '';
   $('long-facts').textContent = r ? `from ${plural(r.chars, 'character')} · ${span(latest.requests.totals.sound_seconds)} in all` : '';
 
@@ -610,6 +615,10 @@ function opens(r, ...cells) {
   return row;
 }
 
+// How long the sound is that it made or heard, and whose voice it is.
+const sound = (r) => listens(r) ? r.heard_seconds : r.sound_seconds;
+const who = (r) => listens(r) ? 'listens' : r.voice ?? none;
+
 function table() {
   const last = `${done.length ? done[done.length - 1].number : 0} ${done.length} ${rows}`;
   if ($('rows').dataset.last === last && $('rows').children.length) return;
@@ -617,9 +626,9 @@ function table() {
   $('rows').replaceChildren(...done.slice(-rows).reverse().map((r) => opens(r,
     make('td', {}, clock(Date.parse(r.at), true)), make('td', {}, make('a', { href: `#/requests/${r.id}` }, `r_${r.id}`)),
     make('td', {}, state(...ENDS[r.end])),
-    make('td', {}, r.model ?? none), make('td', {}, r.voice ?? none), make('td', {}, r.key),
-    ...[r.chars.toLocaleString(), seconds(r.waited_ms), seconds(r.first_sound_ms),
-      r.sound_seconds ? `${r.sound_seconds.toFixed(1)} s` : none, times(speed(r)), seconds(r.took_ms)]
+    make('td', {}, r.model ?? none), make('td', { className: listens(r) ? 'quiet' : '' }, who(r)), make('td', {}, r.key),
+    ...[listens(r) ? none : r.chars.toLocaleString(), seconds(r.waited_ms), seconds(r.first_sound_ms),
+      sound(r) ? `${sound(r).toFixed(1)} s` : none, times(speed(r) ?? hearing(r)), seconds(r.took_ms)]
       .map((v) => make('td', { className: 'n' }, v)))));
   if (!done.length) $('rows').append(make('tr', {}, make('td', { colSpan: 12, className: 'quiet' }, 'No requests yet.')));
   $('more').hidden = done.length <= rows;
@@ -644,6 +653,7 @@ function lists() {
   $('totals').replaceChildren(...pairs([
     ['Requests', t.requests.toLocaleString()], ['Sound', span(t.sound_seconds)], ['Characters', t.chars.toLocaleString()],
     ['Mean speed', times(t.speaking_ms ? t.sound_seconds * 1000 / t.speaking_ms : null)],
+    ['Listened to', span(t.heard_seconds)], ['Mean listening speed', times(t.listening_ms ? t.heard_seconds * 1000 / t.listening_ms : null)],
     ['Failed', t.failed.toLocaleString()], ['Refused', t.refused.toLocaleString()],
   ]));
 }
@@ -653,7 +663,7 @@ function bottom(data) {
   $('newest').replaceChildren(...last ? [clock(Date.parse(last.at), true), make('span', {}, last.engine ?? 'syrinx'), last.text] : []);
   $('newest').className = last && last.level !== 'info' ? 'warn' : '';
   const t = data.requests.totals;
-  $('sums').textContent = `${plural(t.requests, 'request')} · ${span(t.sound_seconds)} of sound · ${plural(t.chars, 'character')}`;
+  $('sums').textContent = `${plural(t.requests, 'request')} · ${span(t.sound_seconds)} of sound · ${plural(t.chars, 'character')}${t.heard_seconds ? ` · ${span(t.heard_seconds)} listened to` : ''}`;
   $('n-requests').textContent = done.length + data.requests.recent.length || '';
   $('n-models').textContent = data.engines.length;
   $('n-hardware').textContent = data.gpus.length ? plural(data.gpus.length, 'GPU') : '';
@@ -795,11 +805,11 @@ function found() {
   const all = [...latest.requests.active, ...done].sort((a, b) => b.id - a.id);
   $('n-all').textContent = all.length;
   return all.filter((r) => (which !== 'active' || !r.end) && (which !== 'errors' || failed(r))
-    && (!words || [`r_${r.id}`, r.model, r.voice, r.key, r.asked_for].some((t) => t?.toLowerCase().includes(words))));
+    && (!words || [`r_${r.id}`, r.model, r.voice, r.key, r.asked_for, r.kind].some((t) => t?.toLowerCase().includes(words))));
 }
 const took = (r) => r.took_ms ?? now - Date.parse(r.at);
 const nowDoing = (r) => r.end ? ENDS[r.end] : r.first_sound_ms !== null ? ['●', 'good', 'Speaking']
-  : r.waited_ms !== null ? ['◌', 'busy', 'Starting to speak'] : ['…', '', 'Waiting'];
+  : r.waited_ms === null ? ['…', '', 'Waiting'] : listens(r) ? ['●', 'good', 'Listening'] : ['◌', 'busy', 'Starting to speak'];
 
 function list() {
   const items = found();
@@ -811,8 +821,8 @@ function list() {
     $('items').dataset.last = signs;
     const focused = $('items').contains(document.activeElement);
     $('items').replaceChildren(...items.map((i) => make('li', {}, make('a', { href: `#/requests/${i.id}`, className: i === r ? 'on' : '' },
-      make('b', {}, i.voice ? `${i.voice} · ${i.model ?? 'no model'}` : 'no voice'), make('span', {}, seconds(Math.max(0, took(i)))),
-      make('span', {}, `${clock(Date.parse(i.at), true)}${speed(i) === null ? '' : ` · ${times(speed(i))}`}`),
+      make('b', {}, listens(i) ? `Listens · ${i.model ?? 'no model'}` : i.voice ? `${i.voice} · ${i.model ?? 'no model'}` : 'no voice'), make('span', {}, seconds(Math.max(0, took(i)))),
+      make('span', {}, `${clock(Date.parse(i.at), true)}${(speed(i) ?? hearing(i)) === null ? '' : ` · ${times(speed(i) ?? hearing(i))}`}`),
       !i.end || failed(i) || i.end === 'left' ? state(...nowDoing(i)) : make('span', {}, `r_${i.id}`)))));
     if (focused) $('items').querySelector('.on')?.focus();
   }
@@ -829,20 +839,27 @@ function detail(r) {
   const sign = [r.id, r.end, r.end ? 0 : now, part, admin, Boolean(s), s?.why].join();
   if ($('detail').dataset.last === sign) return;
   $('detail').dataset.last = sign;
-  $('what').replaceChildren(make('b', {}, 'POST /v1/audio/speech'), ...[r.model ?? 'no model', clock(Date.parse(r.at), true)].map((t) => make('span', {}, t)), state(...nowDoing(r)));
+  $('what').replaceChildren(make('b', {}, `POST /v1/audio/${listens(r) ? 'transcriptions' : 'speech'}`), ...[r.model ?? 'no model', clock(Date.parse(r.at), true)].map((t) => make('span', {}, t)), state(...nowDoing(r)));
   for (const b of $('detail').querySelectorAll('[role=tab]')) b.setAttribute('aria-selected', String(b.value === part));
   $('copy-sent').hidden = part === 'timing' || (part === 'read' && !s?.text);
   $('copy-sent').textContent = 'Copy';
   const problem = r.problem ? make('p', { className: 'notice' }, r.problem) : null;
-  const why = !admin ? 'Only an admin key can see the text.' : s ? s.why ?? null : 'Fetching the text.';
+  const why = !admin ? 'Only an admin key can see the text.'
+    : listens(r) && r.end && r.end !== 'done' ? 'There is no text, because it didn\'t get to the end.' : s ? s.why ?? null
+    : listens(r) && !r.end ? 'The text comes when it has listened.' : 'Fetching the text.';
   const body = {
-    read: () => [make('div', { className: 'message' }, make('h2', {}, 'Text'),
-      s?.text !== undefined ? make('p', { className: 'text' }, s.text) : make('p', { className: 'quiet' }, why))],
+    read: () => [make('div', { className: 'message' }, make('h2', {}, listens(r) ? 'What was heard' : 'Text'),
+      s?.text ? make('p', { className: 'text' }, s.text) : s?.text === '' ? make('p', { className: 'quiet' }, 'Nobody spoke.') : make('p', { className: 'quiet' }, why))],
     request: () => [make('pre', {}, asked(r))],
     timing: () => [timing(r)],
   }[part]();
   $('body').replaceChildren(...[problem, ...body].filter(Boolean));
-  $('facts').replaceChildren(...pairs([
+  $('facts').replaceChildren(...pairs(listens(r) ? [
+    ['Recording', r.heard_seconds === null ? none : `${r.heard_seconds.toFixed(1)} s`], ['Listening', seconds(r.listening_ms)],
+    ['Speed', times(hearing(r)), hearing(r) === null ? null : 'real time'], ['Wait', seconds(r.waited_ms)],
+    ['Wall clock', seconds(Math.max(0, took(r)))], ['Status', r.status ? String(r.status) : none], ['Format', r.format ?? none],
+    ['Key', r.key], ['Request', `r_${r.id}`],
+  ] : [
     ['First sound', seconds(r.first_sound_ms)], ['Speed', times(speed(r)), speed(r) === null ? null : 'real time'], ['Wait', seconds(r.waited_ms)],
     ['Sound', r.sound_seconds ? `${r.sound_seconds.toFixed(1)} s` : none], ['Characters', r.chars.toLocaleString()],
     ['Wall clock', seconds(Math.max(0, took(r)))], ['Status', r.status ? String(r.status) : none], ['Format', r.format ?? none],
@@ -853,6 +870,10 @@ function detail(r) {
 // The request as it came, with the text only for an admin.
 function asked(r) {
   const s = sent.get(r.id);
+  if (listens(r)) {
+    const file = r.heard_seconds === null ? 'a recording, not kept' : `a recording of ${r.heard_seconds.toFixed(1)} s, not kept`;
+    return JSON.stringify({ file, model: r.asked_for ?? undefined, response_format: r.format ?? undefined, ...(s?.settings ?? r.settings) }, null, 2);
+  }
   return JSON.stringify({ model: r.asked_for ?? undefined, voice: r.voice ?? undefined, response_format: r.format ?? undefined,
     ...(s?.settings ?? r.settings), input: s?.text ?? `${plural(r.chars, 'character')}, not shown` }, null, 2);
 }
@@ -873,7 +894,9 @@ function timing(r) {
   const all = Math.max(1, took(r));
   const wait = r.waited_ms ?? all;
   const parts = [['Waiting for its turn', 0, wait]];
-  if (r.waited_ms !== null) parts.push(['Until the first sound', wait, r.first_sound_ms ?? all]);
+  if (listens(r)) {
+    if (r.waited_ms !== null) parts.push(['Listening', wait, r.listening_ms === null ? all : wait + r.listening_ms]);
+  } else if (r.waited_ms !== null) parts.push(['Until the first sound', wait, r.first_sound_ms ?? all]);
   if (r.first_sound_ms !== null) parts.push(['Speaking', r.first_sound_ms, Math.max(r.first_sound_ms, wait + (r.speaking_ms ?? 0))]);
   return make('div', { className: 'timing' }, ...parts.map(([name, from, to], i) => {
     const fill = make('i', { className: `p${i}` });
@@ -1094,6 +1117,7 @@ function history(always) {
   // Nothing is known from before the server started.
   const from = Math.min(now - 60000, Math.max(Date.parse(started), range ? now - range : Math.min(...all.map((r) => r.t))));
   const list = all.filter((r) => r.t >= from && (!only || r.model === only));
+  const heard = list.filter((r) => r.listening_ms !== null);
 
   $('kept').textContent = `The last 500 requests are kept until the program stops. There are ${done.length} now.`;
   const count = (end) => list.filter((r) => r.end === end).length;
@@ -1102,6 +1126,7 @@ function history(always) {
     ['Median time to first sound', seconds(median(list.map((r) => r.first_sound_ms).filter((v) => v !== null)))],
     ['Median speed', times(median(list.map(speed).filter((v) => v !== null)))],
     ['Sound made', span(list.reduce((a, r) => a + r.sound_seconds, 0))],
+    ...heard.length ? [['Median time to listen', seconds(median(heard.map((r) => r.listening_ms)))], ['Listened to', span(heard.reduce((a, r) => a + r.heard_seconds, 0))]] : [],
     ['Failed', count('failed').toLocaleString()],
     ['Refused', count('refused').toLocaleString()],
   ];

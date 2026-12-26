@@ -236,7 +236,7 @@ impl Adapter for Zonos3 {
         args
     }
 
-    fn environment(&self, instance: &str) -> Vec<(OsString, OsString)> {
+    fn environment(&self, _: Placement, instance: &str) -> Vec<(OsString, OsString)> {
         let mut vars = vec![("ZONOS3_ACCESS_TOKEN".into(), instance.into())];
         if let Some(ffmpeg) = &self.options.ffmpeg {
             vars.push(("ZONOS3_FFMPEG".into(), ffmpeg.clone().into()));

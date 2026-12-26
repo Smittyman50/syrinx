@@ -128,7 +128,7 @@ pub struct Status {
     pub place: Option<&'static str>,
     pub process: Option<u32>,
     pub ready_since: Option<Timestamp>,
-    /// How many voices it has been given.
+    /// How many voices it has been given, if it speaks.
     pub voices: Option<usize>,
     pub waiting: usize,
     /// How often it had to be started again because it broke.
@@ -160,7 +160,7 @@ pub struct Instance {
 }
 
 impl Instance {
-    /// It makes no sound any more: have it killed and started again.
+    /// It no longer gets anywhere: have it killed and started again.
     pub fn is_stuck(&self) {
         self.stuck.notify_one();
     }
@@ -250,7 +250,8 @@ impl Engine {
                 status.process = instance.process;
                 status.ready_since = Some(instance.since);
                 // Held while a voice is handed over; then the page has to do without.
-                status.voices = instance.loaded.try_lock().ok().map(|l| l.len());
+                let voices = || instance.loaded.try_lock().ok().map(|l| l.len());
+                status.voices = self.adapter.can_speak().then(voices).flatten();
             }
         }
         status
@@ -481,7 +482,7 @@ impl Engine {
         let port = TcpListener::bind("127.0.0.1:0").await?.local_addr()?.port();
         let name = format!("syrinx-{}-{}", self.id, random_hex(8));
         let mut command = Command::new(&self.config.program);
-        command.args(self.adapter.arguments(port, placement, &name)).envs(self.adapter.environment(&name));
+        command.args(self.adapter.arguments(port, placement, &name)).envs(self.adapter.environment(placement, &name));
         let begun = Instant::now();
         tracing::info!(engine = self.id, "starting {} ({placement:?})", self.config.program.display());
         let (mut child, tie) = process::spawn(command)
@@ -564,7 +565,7 @@ impl Engine {
                 sleep(limit - used.elapsed().min(limit)).await;
                 continue;
             }
-            // Speech in progress holds a slot, and counts from when it ends.
+            // A request in progress holds a slot, and counts from when it ends.
             if let Some(slots) = self.all_slots()
                 && self.used.lock().unwrap().elapsed() >= limit
             {
@@ -577,6 +578,9 @@ impl Engine {
     /// Hand every voice to a fresh engine and have it say a word, so the first request doesn't have to
     /// wait for that. One at a time, and each in turn with the requests that are waiting.
     async fn give_voices(self: Arc<Self>, library: Arc<Library>) {
+        if !self.adapter.can_speak() {
+            return;
+        }
         let listing = library.clone();
         let Ok(Ok((voices, _))) = tokio::task::spawn_blocking(move || listing.list()).await else { return };
         let died = self.warming.swap(false, Ordering::Relaxed);

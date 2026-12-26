@@ -1,21 +1,27 @@
 # Syrinx
 
-A self-hosted speech server. It runs text-to-speech engines behind one OpenAI-style API, with API keys and a library of voices made from recordings.
+A self-hosted speech server. It runs engines that speak, and ones that turn speech into text, behind one OpenAI-style API, with API keys and a library of voices made from recordings.
 
 The server is written in Rust and is the only part on the network. Each engine is a program of its own that listens on this machine only. Syrinx starts it, watches it, starts it again when it stops, and lets requests wait their turn.
 
-It works with two engines:
+It works with two engines that speak:
 
 | Adapter | Engine | Needs for a voice |
 |---|---|---|
 | `qwentts` | [qwentts.cpp](https://github.com/ServeurpersoCom/qwentts.cpp)'s `tts-server` with a Qwen3-TTS Base model | up to 30 seconds and what is said in it |
 | `zonos3` | [ZONOS3-Mini](https://github.com/Zyphra/ZONOS3-Mini/tree/main/servers/ggml)'s `zonos3-server`, and ffmpeg | up to 60 seconds |
 
+and one that listens:
+
+| Adapter | Engine | Needs |
+|---|---|---|
+| `parakeet` | [parakeet.cpp](https://github.com/mudler/parakeet.cpp)'s `parakeet-server` with NVIDIA's [Parakeet TDT 0.6B v2](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v2), which knows English only | ffmpeg |
+
 A model is either kept loaded or loaded on demand. One that is kept loaded says a word in each voice when it starts, so that the first reply isn't slow. One that is loaded on demand is started by the first request, stops after ten minutes without one, and makes room when another needs its memory.
 
 ## Set it up
 
-You need the `syrinx` program and at least one engine with its models. For `tts-server` those are a **base** talker and the tokenizer; for `zonos3-server`, `backbone-ptq.gguf`, `zac-keep2.gguf` and `spk-encoder.gguf`. Syrinx doesn't download engines or models.
+You need the `syrinx` program and at least one engine with its models. For `tts-server` those are a **base** talker and the tokenizer; for `zonos3-server`, `backbone-ptq.gguf`, `zac-keep2.gguf` and `spk-encoder.gguf`; for `parakeet-server`, `tdt-0.6b-v2-q8_0.gguf`. `default_engine` has to be one that speaks. Syrinx doesn't download engines or models.
 
 1. Copy [syrinx.example.toml](syrinx.example.toml) to `syrinx.toml` and put your paths in it. `syrinx check` says whether it's right.
 2. Make a key. It's shown only this once.
@@ -46,6 +52,7 @@ This copies each `<name>.wav` with its text in `<name>.txt`, and leaves the fold
 | | Permission |
 |---|---|
 | `POST /v1/audio/speech` | `speak` |
+| `POST /v1/audio/transcriptions` | `speak` |
 | `GET /v1/models` | `speak` |
 | `GET /v1/audio/voices` | `speak` |
 | `POST /v1/audio/voices` | `manage-voices` |
@@ -68,6 +75,25 @@ Send the key as `Authorization: Bearer <key>`. Errors are `{"error": {"message",
 
 What goes wrong before the first sound is an error status. What goes wrong later cuts the connection. If the client hangs up, the engine stops.
 
+**Listening** takes a form (`multipart/form-data`) with the recording as `file`, and optionally:
+
+- `model`: without it, the first model that listens
+- `response_format`: `json` (`{"text": "..."}`; the default) or `text`
+
+Other fields, such as `prompt` and `language`, are accepted and ignored. The recording can be WAV, WebM, Ogg, MP4, MP3, FLAC or something like it, up to `max_upload_mb` and 10 minutes. If nobody speaks in it, the text is empty. In the list of models, `can_transcribe` says which ones listen. They have no voices and can't speak.
+
+| Status | |
+|---|---|
+| 400 | the request is wrong, the file isn't sound, or the model doesn't listen |
+| 404 | there is no such model |
+| 413 | the recording is too large or too long |
+| 502 | the engine failed. It isn't the recording's fault, as far as Syrinx can tell |
+| 503 | the model is still loading, or too many are waiting; `Retry-After` says when to try again |
+
+```
+curl http://localhost:8880/v1/audio/transcriptions -H "Authorization: Bearer $KEY" -F file=@question.webm
+```
+
 **Adding a voice** takes `name`, `wav_b64` (a WAV file) and `ref_text` (what is said in the recording). Without `ref_text`, or with a recording longer than 30 seconds, only ZONOS can use the voice. `models` in the list of voices says which can. Optional are `default_model`, `person` (whose voice it is) and `agreed_on` (a date). A `default_model` that can't use the recording is refused, and nothing is saved. Names are kept in lowercase. A name that exists is replaced.
 
 ```
@@ -86,7 +112,7 @@ syrinx key add "My browser" --allow admin
 
 The **Console** has the speed, the time to the first sound and the length of the last requests, and below that:
 
-- **Requests**: what is being spoken, what is waiting, and what came before
+- **Requests**: what is being spoken or listened to, what is waiting, and what came before
 - **Stats**: the last request, the best ones, the totals, and charts over time
 - **Models**: a row for each, with its state, its memory and its last problem
 - **Hardware**: load, power, temperature and memory of NVIDIA cards (if `nvidia-smi` is there), and the processor and memory
@@ -96,7 +122,7 @@ The **Requests** page lists the last 500 requests. Choose one to see what was se
 
 The menu at the top says what is loaded. Looking doesn't load a model. The history is only in memory, so it's empty after the program stops.
 
-**The text to speak** and settings in words, such as `instructions`, can only be seen with an `admin` key, one request at a time. They are never logged or written to a file, and are gone after any restart, also one from the dashboard, and after **Clear all**.
+**The text to speak, what was heard** and settings in words, such as `instructions`, can only be seen with an `admin` key, one request at a time. They are never logged or written to a file, and are gone after any restart, also one from the dashboard, and after **Clear all**.
 
 An `admin` can also:
 
@@ -126,9 +152,9 @@ Versions before the dashboard can't read a key file with `view-dashboard` or `ad
 
 `syrinx key add | list | revoke` and `syrinx voice list | import | set | delete` count at once, also while the server runs. One exception: a voice deleted this way can't be used any more, but stays in the engine's memory until the engine restarts. Deleting it through the API clears that too, except from ZONOS, which can't forget a voice before it stops.
 
-Only hashes of the keys are kept, in `keys.json` next to the voices folder. A key may only `speak` unless you allow `manage-voices`, `view-dashboard` or `admin`, which is everything. Whoever has an `admin` key can make more keys, so give it to nobody else.
+Only hashes of the keys are kept, in `keys.json` next to the voices folder. A key may only `speak`, which includes listening, unless you allow `manage-voices`, `view-dashboard` or `admin`, which is everything. Whoever has an `admin` key can make more keys, so give it to nobody else.
 
-Each voice is a folder with the original recording, its text, and the files prepared for each engine. To back up every voice, back up `voices_dir`. The API never gives out a recording, and neither recordings nor spoken text are logged.
+Each voice is a folder with the original recording, its text, and the files prepared for each engine. To back up every voice, back up `voices_dir`. The API never gives out a recording, and neither recordings nor spoken text are logged. A recording to listen to is kept in the folder for temporary files until it has been read, and what was heard only in memory.
 
 ## Working on it
 
@@ -136,7 +162,7 @@ Each voice is a folder with the original recording, its text, and the files prep
 cargo test
 ```
 
-The tests start a stand-in for the engines ([examples/fake-tts-server.rs](examples/fake-tts-server.rs)), so they need no model and no GPU. On Windows, `sh scripts/check-release.sh` also tests the Linux build in WSL and puts both programs in `dist/`.
+The tests start a stand-in for the engines ([examples/fake-tts-server.rs](examples/fake-tts-server.rs)), so they need no model and no GPU, but they do need ffmpeg. On Windows, `sh scripts/check-release.sh` also tests the Linux build, in Docker on a Linux machine that it reaches with the command in `LINUX_TEST_SSH`, such as `ssh me@testing`, and puts both programs in `dist/`.
 
 On Windows, Rust needs a linker: Microsoft's C++ Build Tools, or with the `x86_64-pc-windows-gnu` toolchain a complete MinGW-w64 such as `winget install BrechtSanders.WinLibs.POSIX.MSVCRT`.
 
@@ -152,13 +178,14 @@ For GitHub it also needs a push mirror to the repository there and, in Gitea und
 
 Only a build of exactly the tagged commit calls itself `0.2.0`, on the dashboard, in the log and with `syrinx --version`. Any other build adds its commit, as in `0.2.0+2fb57bc`, and `.changed` if the code had changes that weren't committed.
 
-**A new engine** needs an adapter: a file like [src/adapters/qwentts.rs](src/adapters/qwentts.rs) that says how to start the engine, how to tell that it's ready, how to prepare a recording for it and how to ask it to speak. Add it to `build` in [src/adapters/mod.rs](src/adapters/mod.rs). If the engine makes another kind of sound, the adapter turns it into 24 kHz, 16-bit, mono.
+**A new engine** needs an adapter: a file like [src/adapters/qwentts.rs](src/adapters/qwentts.rs) that says how to start the engine, how to tell that it's ready, how to prepare a recording for it and how to ask it to speak, or to listen as [src/adapters/parakeet.rs](src/adapters/parakeet.rs) does. Add it to `build` in [src/adapters/mod.rs](src/adapters/mod.rs). If the engine makes another kind of sound, the adapter turns it into 24 kHz, 16-bit, mono.
 
 | | |
 |---|---|
 | `src/api.rs` | the HTTP API, and which model speaks |
 | `src/engine.rs` | starts, watches and restarts an engine; its queue |
 | `src/adapters/` | what is particular to each engine |
+| `src/recording.rs` | turns a recording to listen to into what the engines take |
 | `src/voices.rs` | the voice library and the import |
 | `src/keys.rs` | API keys |
 | `src/stats.rs` | what is remembered of each request |
@@ -169,3 +196,5 @@ Only a build of exactly the tagged commit calls itself `0.2.0`, on the dashboard
 ## License
 
 [MIT](LICENSE)
+
+Engines and models have their own. Parakeet TDT 0.6B v2 is by NVIDIA, under [CC-BY-4.0](https://creativecommons.org/licenses/by/4.0/), which asks you to name them where you use it.

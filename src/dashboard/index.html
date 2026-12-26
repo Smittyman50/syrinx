@@ -95,7 +95,7 @@
           <thead><tr>
             <th>Time</th><th>ID</th><th>Result</th><th>Model</th><th>Voice</th><th>Key</th>
             <th class="n">Characters</th><th class="n">Wait</th><th class="n">First sound</th>
-            <th class="n">Sound</th><th class="n">Speed</th><th class="n">Took</th>
+            <th class="n" title="Made, or listened to">Sound</th><th class="n">Speed</th><th class="n">Took</th>
           </tr></thead>
           <tbody id="rows"></tbody>
         </table>
@@ -163,7 +163,7 @@
 
     <div id="page-requests" hidden>
       <div id="list">
-        <input id="find" type="search" placeholder="Filter by id, model, voice or key" aria-label="Filter" spellcheck="false" autocomplete="off">
+        <input id="find" type="search" placeholder="Filter by id, model, voice, key, or listen" aria-label="Filter" spellcheck="false" autocomplete="off">
         <div class="bar">
           <span id="which" class="choice">
             <button type="button" aria-pressed="true" value="">All <span id="n-all"></span></button>
@@ -201,7 +201,7 @@
           <label>Name <input id="name" maxlength="64" autocomplete="off" required placeholder="Who or what it's for"></label>
           <fieldset>
             <legend>It may</legend>
-            <label><input type="checkbox" value="speak" checked> speak</label>
+            <label><input type="checkbox" value="speak" checked> speak and listen</label>
             <label><input type="checkbox" value="manage-voices"> manage voices</label>
             <label><input type="checkbox" value="view-dashboard"> view the dashboard</label>
             <label><input type="checkbox" value="admin"> do everything (admin)</label>

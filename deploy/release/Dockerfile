@@ -5,7 +5,7 @@
 # The Windows program is built here but can't be tested here: scripts/check-release.sh does that.
 FROM rust:1.100-slim-trixie AS build
 RUN apt-get update \
- && apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 git \
+ && apt-get install -y --no-install-recommends ffmpeg gcc-mingw-w64-x86-64 git \
  && rm -rf /var/lib/apt/lists/* \
  && rustup target add x86_64-unknown-linux-musl x86_64-pc-windows-gnu \
  && useradd --create-home builder \

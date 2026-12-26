@@ -18,10 +18,11 @@ use crate::fsutil::{hex, random_hex, write_atomic};
 use crate::server;
 
 const SERVER: [&str; 3] = ["default_engine", "max_text_chars", "max_upload_mb"];
-const ENGINE: [&str; 13] = [
+const ENGINE: [&str; 14] = [
     "device",
     "gpu_device",
     "slots",
+    "threads",
     "keep_loaded",
     "idle_stop_seconds",
     "memory_gb",

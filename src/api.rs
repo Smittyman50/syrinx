@@ -1,11 +1,12 @@
-//! The HTTP API. Speech and models follow OpenAI's; the voice calls follow qwentts.cpp's.
+//! The HTTP API. Speech, transcriptions and models follow OpenAI's; the voice calls follow qwentts.cpp's.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
-use axum::extract::{Path, State};
+use axum::extract::multipart::{Field, MultipartError};
+use axum::extract::{DefaultBodyLimit, FromRequest, Multipart, Path, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -17,6 +18,7 @@ use futures_util::stream;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
+use tempfile::TempPath;
 use tokio::time::{Instant, timeout};
 use tokio_util::sync::CancellationToken;
 
@@ -26,8 +28,9 @@ use crate::config::ServerConfig;
 use crate::dashboard;
 use crate::engine::{Engine, Lease, Unavailable};
 use crate::keys::{Key, KeyStore, Permission};
+use crate::recording::{self, Unreadable};
 use crate::server::Host;
-use crate::stats::{self, End, Sent, Track};
+use crate::stats::{self, End, Kind, Sent, Track};
 use crate::voices::{Library, NewVoice, Voice};
 
 pub struct App {
@@ -48,10 +51,12 @@ type Shared = State<Arc<App>>;
 type Answer = Result<Response, ApiError>;
 
 pub fn router(app: Arc<App>) -> Router {
+    let upload = DefaultBodyLimit::max(app.config.max_upload_mb * 1_000_000);
     Router::new()
         .route("/health", get(health))
         .route("/v1/models", get(models))
         .route("/v1/audio/speech", post(speech))
+        .route("/v1/audio/transcriptions", post(transcriptions).layer(upload))
         .route("/v1/audio/voices", get(voices).post(add_voice))
         .route("/v1/audio/voices/{name}", delete(delete_voice))
         .merge(dashboard::routes())
@@ -256,6 +261,8 @@ async fn models(State(app): Shared, headers: HeaderMap) -> Answer {
                 "owned_by": "syrinx",
                 "default": i == 0,
                 "loaded": e.is_loaded(),
+                // With `can_clone` off, this is how Agent HQ tells a model that only listens.
+                "can_transcribe": e.adapter.can_transcribe(),
             });
             if let (Value::Object(model), Value::Object(more)) = (&mut model, cloning(e.adapter.limits())) {
                 model.extend(more);
@@ -296,16 +303,21 @@ struct Speech {
 
 async fn speech(State(app): Shared, headers: HeaderMap, body: Body) -> Answer {
     let key = app.allow(&headers, Permission::Speak)?;
-    let track = app.host.stats.begin(&key);
+    let track = app.host.stats.begin(Kind::Speak, &key);
     let answer = speak(&app, key, &track, body).await;
+    note_status(&track, &answer);
+    answer
+}
+
+/// Write down what the client is told, and why it isn't what it asked for.
+fn note_status(track: &Track, answer: &Answer) {
     let status = answer.as_ref().map_or_else(|e| e.status, Response::status);
     track.note(|r| r.status = Some(status.as_u16()));
-    if let Err(e) = &answer {
+    if let Err(e) = answer {
         // 503 is one too many, or a model that isn't there: only the last is a failure of the server.
         let end = if e.status.is_client_error() || e.busy { End::Refused } else { End::Failed };
         track.end(end, Some(&e.message));
     }
-    answer
 }
 
 async fn speak(app: &Arc<App>, key: String, track: &Arc<Track>, body: Body) -> Answer {
@@ -494,6 +506,169 @@ impl Drop for Speaking {
     }
 }
 
+// --------------------------------------------------------------------- listening
+
+/// More than any field needs that isn't the recording.
+const MAX_FIELD: usize = 20_000;
+const MAX_FIELDS: usize = 40;
+
+/// A request to turn a recording into text.
+struct Listen {
+    file: TempPath,
+    model: Option<String>,
+    response_format: Option<String>,
+    /// The other fields, such as `prompt` or `language`.
+    options: Map<String, Value>,
+}
+
+async fn transcriptions(State(app): Shared, headers: HeaderMap, request: Request) -> Answer {
+    let key = app.allow(&headers, Permission::Speak)?;
+    let track = app.host.stats.begin(Kind::Listen, &key);
+    let answer = transcribe(&app, key, &track, request).await;
+    note_status(&track, &answer);
+    if answer.is_ok() {
+        track.end(End::Done, None);
+    }
+    answer
+}
+
+fn upload_failed(e: &MultipartError) -> ApiError {
+    match e.status() {
+        StatusCode::PAYLOAD_TOO_LARGE => {
+            ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "the recording is larger than this server takes")
+        }
+        _ => ApiError::bad("the request isn't valid multipart/form-data, or was cut off"),
+    }
+}
+
+async fn text_of(mut field: Field<'_>, name: &str) -> Result<String, ApiError> {
+    let mut data = Vec::new();
+    while let Some(piece) = field.chunk().await.map_err(|e| upload_failed(&e))? {
+        data.extend_from_slice(&piece);
+        if data.len() > MAX_FIELD {
+            return Err(ApiError::bad(format!("the field {name:?} is too long")));
+        }
+    }
+    String::from_utf8(data).map_err(|_| ApiError::bad(format!("the field {name:?} isn't text")))
+}
+
+/// Read the form. The recording goes straight to a file, so that many who wait don't fill the memory.
+async fn read_listen(request: Request) -> Result<Listen, ApiError> {
+    let kept = |e: std::io::Error| ApiError::internal("the recording can't be kept while it's read", &e.into());
+    let mut form = Multipart::from_request(request, &())
+        .await
+        .map_err(|_| ApiError::bad("send the recording as multipart/form-data, in the field 'file'"))?;
+    let (mut file, mut fields, mut count) = (None, Map::new(), 0);
+    while let Some(mut field) = form.next_field().await.map_err(|e| upload_failed(&e))? {
+        count += 1;
+        if count > MAX_FIELDS {
+            return Err(ApiError::bad("the request has too many fields"));
+        }
+        let name: String = field.name().unwrap_or_default().chars().take(64).collect();
+        if name != "file" {
+            let text = text_of(field, &name).await?;
+            fields.insert(name, text.into());
+            continue;
+        }
+        let mut upload = recording::Upload::new().map_err(kept)?;
+        while let Some(piece) = field.chunk().await.map_err(|e| upload_failed(&e))? {
+            upload.write(&piece).await.map_err(kept)?;
+        }
+        file = Some(upload.finish().await.map_err(kept)?);
+    }
+    let file = file.ok_or_else(|| ApiError::bad("the recording is missing: send it in the field 'file'"))?;
+    let mut word = |name: &str| {
+        let text = fields.remove(name)?.as_str()?.trim().to_owned();
+        Some(text).filter(|t| !t.is_empty())
+    };
+    let (model, response_format) = (word("model"), word("response_format"));
+    // Every field of a form is text. A number is shown as one.
+    for value in fields.values_mut() {
+        if let Some(number) = value.as_str().and_then(|t| serde_json::from_str(t).ok()) {
+            *value = Value::Number(number);
+        }
+    }
+    Ok(Listen { file, model, response_format, options: fields })
+}
+
+impl App {
+    /// The model asked for, or else the first that listens.
+    fn listener(&self, model: Option<&str>) -> Result<&Arc<Engine>, ApiError> {
+        let mut able = self.engines.iter().filter(|e| e.adapter.can_transcribe());
+        let Some(model) = model else {
+            let none = "this server has no model that turns speech into text";
+            return able.next().ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, none));
+        };
+        let engine = self.engine_called(model)?;
+        if engine.adapter.can_transcribe() {
+            return Ok(engine);
+        }
+        let can: Vec<_> = able.map(|e| e.id.as_str()).collect();
+        let can = if can.is_empty() { "no model here can".into() } else { format!("use: {}", can.join(", ")) };
+        Err(ApiError::bad(format!("{} can't turn speech into text; {can}", engine.id)))
+    }
+}
+
+async fn transcribe(app: &Arc<App>, key: String, track: &Arc<Track>, request: Request) -> Answer {
+    let request = read_listen(request).await?;
+    track.note(|r| {
+        r.asked_for = request.model.as_ref().map(|m| m.chars().take(64).collect());
+        r.settings = stats::settings(&request.options);
+    });
+    let engine = app.listener(request.model.as_deref())?.clone();
+    track.note(|r| r.model = Some(engine.id.clone()));
+    let as_text = match request.response_format.as_deref() {
+        None | Some("json") => false,
+        Some("text") => true,
+        Some(_) => return Err(ApiError::bad("'response_format' can be json or text")),
+    };
+    track.note(|r| r.format = Some(if as_text { "text" } else { "json" }));
+
+    // From here on, a client that hangs up drops this function where it is, and its turn and the recording
+    // with it. The recording is only converted once it's its turn: that keeps ffmpeg to one for each slot.
+    let asked = Instant::now();
+    let lease = lease(&engine).await?;
+    let turn = Instant::now();
+    let waited = turn - asked;
+    track.note(|r| r.waited_ms = Some(waited.as_millis() as u64));
+    let sound = recording::read(engine.adapter.ffmpeg(), request.file).await.map_err(|e| {
+        let status = match e {
+            Unreadable::NotSound => StatusCode::BAD_REQUEST,
+            Unreadable::TooLong => StatusCode::PAYLOAD_TOO_LARGE,
+            Unreadable::Failed(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        ApiError::new(status, e.to_string())
+    })?;
+    let seconds = sound.seconds();
+    track.note(|r| r.heard_seconds = Some(seconds));
+
+    let text = if sound.samples.is_empty() {
+        String::new()
+    } else {
+        let limit = Duration::from_secs(engine.config.stall_timeout_seconds);
+        let heard = timeout(limit, engine.adapter.transcribe(&lease.instance.endpoint, sound, &request.options));
+        let heard = heard.await.unwrap_or_else(|_| {
+            lease.instance.is_stuck();
+            Err(EngineError::Failed(format!("it wasn't done after {} seconds", limit.as_secs())))
+        });
+        heard.map_err(|e| {
+            tracing::warn!(engine = engine.id, "couldn't listen: {e}");
+            ApiError::engine(&engine, e)
+        })?
+    };
+    let took = turn.elapsed().as_millis() as u64;
+    drop(lease);
+    let sent = Arc::new(Sent { text: text.clone(), settings: request.options });
+    track.note(|r| (r.listening_ms, r.sent) = (Some(took), Some(sent)));
+    let waited_ms = waited.as_millis() as u64;
+    tracing::info!(engine = engine.id, key, waited_ms, took_ms = took, "listened to {seconds:.1} s of sound");
+    let cache = (header::CACHE_CONTROL, "no-store");
+    if as_text {
+        return Ok(([cache, (header::CONTENT_TYPE, "text/plain; charset=utf-8")], text + "\n").into_response());
+    }
+    Ok(([cache], axum::Json(json!({"text": text}))).into_response())
+}
+
 // --------------------------------------------------------------------- the voice library
 
 #[derive(Deserialize)]
@@ -532,10 +707,11 @@ async fn add_voice(State(app): Shared, headers: HeaderMap, body: Body) -> Answer
 
     let mut able = Vec::new();
     let mut reasons = Vec::new();
-    for engine in &app.engines {
+    let asked_for = |e: &Engine| new.default_model.as_ref() == Some(&e.id);
+    for engine in app.engines.iter().filter(|e| e.adapter.can_speak() || asked_for(e)) {
         match new.unusable_by(&*engine.adapter) {
             None => able.push(engine),
-            Some(why) if new.default_model.as_ref() == Some(&engine.id) => {
+            Some(why) if asked_for(engine) => {
                 return Err(ApiError::bad(format!("{} can't be this voice's default model: {why}", engine.id)));
             }
             Some(why) => reasons.push(format!("{}: {why}", engine.id)),

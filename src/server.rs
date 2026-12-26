@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use axum::serve::ListenerExt;
 use futures_util::FutureExt;
 use tokio::net::TcpListener;
@@ -37,7 +37,12 @@ pub fn engines(config: &Config, base: &Path) -> Result<Vec<Arc<Engine>>> {
             Ok(Arc::new(Engine::new(id, c.clone(), adapter, memory.clone())))
         })
         .collect::<Result<Vec<_>>>()?;
-    engines.sort_by_key(|e| e.id != config.server.default_engine);
+    let default = &config.server.default_engine;
+    ensure!(
+        engines.iter().any(|e| e.id == *default && e.adapter.can_speak()),
+        "default_engine is {default:?}, but that one only listens; it has to be a model that speaks"
+    );
+    engines.sort_by_key(|e| e.id != *default);
     memory.share_between(&engines);
     Ok(engines)
 }

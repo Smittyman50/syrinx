@@ -1,4 +1,4 @@
-//! Syrinx: a speech server that runs text-to-speech engines behind one OpenAI-style API.
+//! Syrinx: a speech server that runs speech engines behind one OpenAI-style API.
 
 pub mod adapters;
 pub mod api;
@@ -11,6 +11,7 @@ pub mod fsutil;
 pub mod keys;
 pub mod logs;
 mod process;
+pub mod recording;
 pub mod server;
 pub mod stats;
 pub mod voices;

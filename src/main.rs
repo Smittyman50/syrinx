@@ -10,6 +10,7 @@ use syrinx::adapters::Adapter;
 use syrinx::config::Config;
 use syrinx::keys::{KeyStore, Permission};
 use syrinx::logs::{Keep, Logs};
+use syrinx::recording;
 use syrinx::server::{self, Host};
 use syrinx::voices::{self, Imported, Library};
 use tokio_util::sync::CancellationToken;
@@ -17,7 +18,7 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, Layer};
 
-/// A speech server that runs text-to-speech engines behind one OpenAI-style API
+/// A speech server that runs engines that speak and listen behind one OpenAI-style API
 #[derive(Parser)]
 #[command(version = syrinx::VERSION)]
 struct Cli {
@@ -129,6 +130,13 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 if !found {
                     code = ExitCode::FAILURE;
                 }
+                if e.adapter.can_transcribe() {
+                    let (ffmpeg, works) = (e.adapter.ffmpeg(), recording::works(e.adapter.ffmpeg()));
+                    println!("{}: {} {}", e.id, ffmpeg.display(), if works { "works" } else { "DOESN'T WORK" });
+                    if !works {
+                        code = ExitCode::FAILURE;
+                    }
+                }
             }
             println!("voices: {}", config.server.voices_dir.display());
             println!(
@@ -212,6 +220,7 @@ fn voice(config: &Config, base: &Path, command: VoiceCommand) -> Result<ExitCode
         VoiceCommand::Set { name, person, agreed_on, default_model } => {
             let default_model = match default_model {
                 Some(m) => match engines.iter().find(|e| e.is_called(&m)) {
+                    Some(e) if !e.adapter.can_speak() => bail!("{} listens and doesn't speak", e.id),
                     Some(e) => Some(e.id.clone()),
                     None => bail!("there is no model {m:?} in the config file"),
                 },

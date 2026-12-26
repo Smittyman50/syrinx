@@ -126,6 +126,9 @@ fn revision<'a>(recipe: &str, recordings: impl Iterator<Item = (&'a str, &'a str
 
 /// Why an engine can't use recordings of these lengths and transcripts, if it can't.
 fn unusable<'a>(adapter: &dyn Adapter, recordings: impl Iterator<Item = (f64, &'a str)>) -> Option<String> {
+    if !adapter.can_speak() {
+        return Some("it listens and doesn't speak".into());
+    }
     let limits = adapter.limits();
     if !limits.can_clone {
         return Some("it can't make voices from recordings".into());
@@ -468,9 +471,10 @@ fn import_one(
         Err(e) => return Err(e).context("its transcript can't be read"),
     };
     let new = NewVoice::new(stem, fs::read(wav)?, &text)?;
+    let speakers: Vec<_> = adapters.iter().filter(|(_, a)| a.can_speak()).collect();
     let reasons: Vec<String> =
-        adapters.iter().filter_map(|(id, a)| new.unusable_by(*a).map(|why| format!("{id}: {why}"))).collect();
-    ensure!(reasons.len() < adapters.len(), "no model can use it ({})", reasons.join("; "));
+        speakers.iter().filter_map(|(id, a)| new.unusable_by(*a).map(|why| format!("{id}: {why}"))).collect();
+    ensure!(reasons.len() < speakers.len(), "no model can use it ({})", reasons.join("; "));
     library.add(&new)?;
     Ok(if exists { Imported::Replaced } else { Imported::Added })
 }

@@ -26,7 +26,7 @@ const SAVE_EVERY: i64 = 60;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "kebab-case")]
 pub enum Permission {
-    /// Speak, and list models and voices
+    /// Speak, listen, and list models and voices
     Speak,
     /// Add and delete voices
     ManageVoices,
