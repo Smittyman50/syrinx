@@ -127,6 +127,7 @@ async fn speak(State(fake): State<Arc<Fake>>, Json(body): Json<Value>) -> Respon
         }
     }
     let pieces = fake.control("pieces").as_u64().unwrap_or(5);
+    let first = Duration::from_millis(fake.control("first_ms").as_u64().unwrap_or(0));
     let gap = Duration::from_millis(fake.control("gap_ms").as_u64().unwrap_or(0));
     let sound = stream::unfold(Progress(fake, 0, pieces), move |mut p| {
         let cut = mode == "cut";
@@ -134,9 +135,7 @@ async fn speak(State(fake): State<Arc<Fake>>, Json(body): Json<Value>) -> Respon
             if p.1 == p.2 {
                 return None;
             }
-            if p.1 > 0 {
-                tokio::time::sleep(gap).await;
-            }
+            tokio::time::sleep(if p.1 > 0 { gap } else { first }).await;
             if cut && p.1 == 2 {
                 return Some((Err(std::io::Error::other("cut")), p));
             }

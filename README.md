@@ -124,12 +124,12 @@ Open the server's address in a browser, such as `http://localhost:8880/`, and gi
 syrinx key add "My browser" --allow admin
 ```
 
-![The console: speed, time to the first sound and length of the last requests, a request that is being spoken, and the ones before it](docs/images/console.png)
+![The console: a row for speaking and one for listening, each with its speed, how long it took and the length of the sound for the last requests; below them a request that is being spoken, and the ones before it](docs/images/console.png)
 
-The **Console** has the speed, the time to the first sound and the length of the last requests, and below that:
+The **Console** has a row for speaking and one for listening. Each shows the speed, the wait for the first sound or for the text, and how long the sound or the recording was, for the last requests. Below that:
 
 - **Requests**: what is being spoken or listened to, what is waiting, and what came before
-- **Stats**: the last request, the best ones, the totals, and charts over time
+- **Stats**: the last requests, the best ones, the totals, and charts over time
 - **Models**: a row for each, with its state, its memory and its last problem
 - **Hardware**: load, power, temperature and memory of NVIDIA cards (if `nvidia-smi` is there), and the processor and memory
 - **Logs**: the last 1000 lines, or only the warnings. What the engines print is there for an `admin` only

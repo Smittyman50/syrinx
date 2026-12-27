@@ -86,6 +86,7 @@ async fn data(
                 "default": i == 0,
                 "on_demand": engine.config.on_demand(),
                 "slots": engine.config.slots,
+                "listens": engine.adapter.can_transcribe(),
                 "status": status,
                 "memory": memory,
                 "gpu_memory": gpu_memory,

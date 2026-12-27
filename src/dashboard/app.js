@@ -499,32 +499,64 @@ const failed = (r) => r.end === 'failed' || r.end === 'refused';
 const latency = (r) => r.first_sound_ms === null ? null : r.first_sound_ms / 1000;
 const open = (r) => { location.hash = `#/requests/${r.id}`; };
 
-function hero() {
-  const active = latest.requests.active;
-  const speaking = active.filter((r) => speed(r) !== null);
-  const live = speaking[speaking.length - 1];
-  const spoke = done.filter((r) => speed(r) !== null);
-  const r = live ?? spoke[spoke.length - 1];
-  for (const id of ['fast', 'soon', 'long']) $(`${id}-when`).textContent = live ? 'now' : 'last request';
-  $('fast-big').textContent = r ? speed(r).toFixed(2) : none;
-  $('soon-big').textContent = r ? latency(r).toFixed(2) : none;
-  $('long-big').textContent = r ? r.sound_seconds.toFixed(1) : none;
-  const listening = active.filter((r) => listens(r) && r.waited_ms !== null).length;
-  const waiting = active.length - speaking.length - listening;
-  $('fast-facts').textContent = r ? `${r.model} · ${r.voice} · ${speaking.length ? `${speaking.length} speaking` : listening ? '' : 'idle'}${listening ? `${speaking.length ? ' · ' : ''}${listening} listening` : ''}${waiting ? ` · ${waiting} waiting` : ''}` : 'Nothing has been spoken yet';
-  $('soon-facts').textContent = r ? `of which ${seconds(r.waited_ms)} waiting for its turn` : '';
-  $('long-facts').textContent = r ? `from ${plural(r.chars, 'character')} · ${span(latest.requests.totals.sound_seconds)} in all` : '';
+// How long someone waited for the text, with the wait for its turn.
+const answered = (r) => r.listening_ms === null ? null : (r.waited_ms + r.listening_ms) / 1000;
+const recorded = (r) => `${r.heard_seconds.toFixed(1)} s recording`;
 
+// The top of the console: a row for speaking and one for listening, each with what counts for it.
+const SIDES = [
+  {
+    id: 'speak', mine: (r) => !listens(r), rate: speed, soon: latency, long: (r) => r.sound_seconds, shape: pipes, mark: 1,
+    nothing: 'Nothing has been spoken yet', doing: 'speaking', names: (r) => `${r.model} · ${r.voice}`,
+    amount: (r, t) => `from ${plural(r.chars, 'character')} · ${span(t.sound_seconds)} in all`,
+    labels: ['Speed of the last requests', 'Time to first sound of the last requests'],
+  },
+  {
+    id: 'listen', mine: listens, rate: hearing, soon: answered, long: (r) => r.heard_seconds, shape: waves,
+    nothing: 'Nothing has been listened to yet', doing: 'listening', names: (r) => r.model,
+    amount: (r, t) => `${span(t.heard_seconds)} in all`,
+    labels: ['Listening speed of the last recordings', 'Time to text of the last recordings'],
+  },
+];
+// A row for what no model here does would stay empty.
+const does = (side) => latest.engines.some((e) => e.listens === (side.id === 'listen')) || done.some((r) => side.mine(r) && side.rate(r) !== null);
+
+function hero() {
   // Drawn again only for a new request, so that what the mouse points at stays.
-  const last = `${done.length ? done[done.length - 1].number : 0} ${done.length}`;
-  if (plotted === last) return;
+  const shown = SIDES.filter(does);
+  const last = `${done.length ? done[done.length - 1].number : 0} ${done.length} ${shown.map((s) => s.id)}`;
+  const again = plotted !== last;
   plotted = last;
-  line($('fast-plot'), spoke.slice(-60), speed, times, 'Speed of the last requests', 1);
-  line($('soon-plot'), spoke.slice(-60), latency, (v) => `${v.toFixed(2)} s`, 'Time to first sound of the last requests');
-  pipes($('long-plot'), spoke.slice(-24));
+  for (const side of SIDES) $(side.id).hidden = !shown.includes(side);
+  $('page-console').classList.toggle('both', shown.length > 1);
+  for (const side of shown) {
+    const put = (id, text) => { $(`${side.id}-${id}`).textContent = text; };
+    const active = latest.requests.active.filter(side.mine);
+    // Speaking has numbers while it goes on. Listening has them when it's done.
+    const live = active.filter((r) => side.rate(r) !== null).pop();
+    const ended = done.filter((r) => side.mine(r) && side.rate(r) !== null);
+    const r = live ?? ended[ended.length - 1];
+    for (const id of ['fast', 'soon', 'long']) put(`${id}-when`, live ? 'now' : 'last request');
+    $(side.id).classList.toggle('none', !r);
+    const rate = r && side.rate(r);
+    put('fast-big', r ? rate.toFixed(rate < 10 ? 2 : 1) : none);
+    put('soon-big', r ? side.soon(r).toFixed(2) : none);
+    put('long-big', r ? side.long(r).toFixed(1) : none);
+    const busy = active.filter((r) => r.waited_ms !== null).length;
+    const waiting = active.length - busy;
+    put('doing', [busy ? `${busy} ${side.doing}` : '', waiting ? `${waiting} waiting` : ''].filter(Boolean).join(' · ') || 'idle');
+    put('fast-facts', r ? side.names(r) : side.nothing);
+    put('soon-facts', r ? `of which ${seconds(r.waited_ms)} waiting for its turn` : '');
+    put('long-facts', r ? side.amount(r, latest.requests.totals) : '');
+    if (!again) continue;
+    line($(`${side.id}-fast-plot`), ended.slice(-60), side.rate, times, side.labels[0], side.mark);
+    line($(`${side.id}-soon-plot`), ended.slice(-60), side.soon, (v) => `${v.toFixed(2)} s`, side.labels[1]);
+    side.shape($(`${side.id}-long-plot`), ended.slice(-24));
+  }
 }
 
-const about = (r) => [`${r.model}, ${r.voice}`, `${clock(Date.parse(r.at), true)}, ${plural(r.chars, 'character')}`];
+const about = (r) => listens(r) ? [r.model, `${clock(Date.parse(r.at), true)}, ${recorded(r)}`]
+  : [`${r.model}, ${r.voice}`, `${clock(Date.parse(r.at), true)}, ${plural(r.chars, 'character')}`];
 
 // Point at a request, or go through them with the arrows; a click or Enter opens it.
 function pointing(svg, points, on, tellIt) {
@@ -608,6 +640,30 @@ function pipes(box, list) {
   box.replaceChildren(svg);
 }
 
+// A recording for each request, drawn like the sound in a recorder: the longer it was, the taller.
+function waves(box, list) {
+  if (!list.length) return box.replaceChildren();
+  const w = Math.max(200, box.clientWidth);
+  const h = box.clientHeight;
+  const most = Math.max(...list.map((r) => r.heard_seconds));
+  const step = Math.min(30, w / list.length);
+  const wide = Math.min(12, step - 3);
+  const from = (w - step * list.length) / 2;
+  const middle = 20 + (h - 22) / 2;
+  const svg = draw('svg', { viewBox: `0 0 ${w} ${h}`, role: 'group', 'aria-label': 'Length of the last recordings' });
+  svg.append(draw('line', { x1: 0, x2: w, y1: middle, y2: middle, class: 'base' }),
+    draw('text', { x: w - 2, y: 12, 'text-anchor': 'end' }, `longest ${most.toFixed(1)} s`));
+  const points = list.map((r, i) => {
+    const long = Math.max(wide, r.heard_seconds / most * (h - 22));
+    const x = from + (i + .5) * step;
+    const pipe = draw('rect', { class: 'pipe', x: x - wide / 2, y: middle - long / 2, width: wide, height: long, rx: wide / 2 });
+    svg.append(pipe);
+    return { r, pipe, x, y: middle - long / 2 };
+  });
+  pointing(svg, points, (p) => { for (const q of points) q.pipe.classList.toggle('on', q === p); }, (p) => `${p.r.heard_seconds.toFixed(1)} s`);
+  box.replaceChildren(svg);
+}
+
 // A row that opens its request. The ID in it is a link, for the keyboard.
 function opens(r, ...cells) {
   const row = make('tr', {}, ...cells);
@@ -639,6 +695,16 @@ function lists() {
   const r = spoke[spoke.length - 1];
   const top = (value) => spoke.length ? spoke.reduce((a, b) => value(b) > value(a) ? b : a) : null;
   const [fast, soon, long] = [top(speed), top((r) => -r.first_sound_ms), top((r) => r.sound_seconds)];
+  const heard = done.filter((r) => hearing(r) !== null);
+  const h = heard[heard.length - 1];
+  const best = (value) => heard.reduce((a, b) => value(b) > value(a) ? b : a);
+  const [speaks, hears] = SIDES.map(does);
+  $('last-spoken').hidden = !speaks;
+  $('last-heard').hidden = !hears;
+  $('last-listen').replaceChildren(...pairs([
+    ['Speed', times(h ? hearing(h) : null)], ['Time to text', seconds(h && answered(h) * 1000)], ['Wait', seconds(h?.waited_ms)],
+    ['Recording', h ? span(h.heard_seconds) : none], ['Model', h?.model ?? none],
+  ]));
   $('last').replaceChildren(...pairs([
     ['Speed', times(r ? speed(r) : null)], ['First sound', seconds(r?.first_sound_ms)], ['Wait', seconds(r?.waited_ms)],
     ['Sound', r ? span(r.sound_seconds) : none], ['Characters', r ? r.chars.toLocaleString() : none], ['Model', r?.model ?? none],
@@ -647,6 +713,9 @@ function lists() {
   $('best').replaceChildren(...pairs([
     ['Speed', times(fast && speed(fast)), by(fast)], ['First sound', seconds(soon?.first_sound_ms), by(soon)],
     ['Longest sound', long ? span(long.sound_seconds) : none, by(long)],
+    ...h ? [[hearing, 'Listening speed', (r) => times(hearing(r))], [(r) => -answered(r), 'Time to text', (r) => seconds(answered(r) * 1000)],
+      [(r) => r.heard_seconds, 'Longest recording', (r) => span(r.heard_seconds)]]
+      .map(([value, name, write]) => [name, write(best(value)), by(best(value))]) : [],
   ]));
   const t = latest.requests.totals;
   $('counting').textContent = `since ${clock(Date.parse(latest.counting_since))}`;
@@ -1139,8 +1208,14 @@ function history(always) {
   $('legend').replaceChildren(...shown.map(([m, c]) => make('span', {}, make('i', { className: c }), m)));
 
   scatter($('first'), list, from, (r) => r.first_sound_ms === null ? null : r.first_sound_ms / 1000,
-    { log: true, write: (v) => `${v} s`, tell: (v) => seconds(v * 1000) });
-  scatter($('speed'), list, from, speed, { write: (v) => `${v}×`, tell: times, mark: 1, markName: 'real time' });
+    { log: true, write: (v) => `${v} s`, tell: (v) => seconds(v * 1000), label: 'Time to first sound of each request' });
+  scatter($('speed'), list, from, speed, { write: (v) => `${v}×`, tell: times, mark: 1, markName: 'real time', label: 'Speed of each request' });
+  for (const card of document.querySelectorAll('.listened')) card.hidden = !does(SIDES[1]);
+  if (does(SIDES[1])) {
+    scatter($('until-text'), list, from, answered,
+      { log: true, write: (v) => `${v} s`, tell: (v) => seconds(v * 1000), label: 'Time to text of each recording' });
+    scatter($('listening-speed'), list, from, hearing, { write: (v) => `${v}×`, tell: times, label: 'Listening speed of each recording' });
+  }
   bars($('count'), list, from);
 
 }
@@ -1205,7 +1280,7 @@ function frame(box, from, ticks, y, write, label) {
 
 const nothing = (box) => box.replaceChildren(make('div', { className: 'empty' }, 'Nothing in this time.'));
 
-function scatter(box, list, from, value, { log, write, tell, mark, markName }) {
+function scatter(box, list, from, value, { log, write, tell, mark, markName, label }) {
   const points = list.map((r) => ({ r, v: value(r) })).filter((p) => p.v !== null);
   if (!points.length) return nothing(box);
   const bottom = box.clientHeight - EDGE.bottom;
@@ -1227,7 +1302,7 @@ function scatter(box, list, from, value, { log, write, tell, mark, markName }) {
     ticks = niceSteps(most, 4);
     y = (v) => bottom - v / ticks[ticks.length - 1] * (bottom - EDGE.top);
   }
-  const { svg, x, right } = frame(box, from, ticks, y, write, box.id === 'first' ? 'Time to first sound of each request' : 'Speed of each request');
+  const { svg, x, right } = frame(box, from, ticks, y, write, label);
   if (mark !== undefined) {
     svg.append(draw('line', { x1: EDGE.left, x2: right, y1: y(mark), y2: y(mark), class: 'mark' }));
   }
@@ -1246,7 +1321,7 @@ function scatter(box, list, from, value, { log, write, tell, mark, markName }) {
     p.dot.classList.add('on');
     const at = svg.getBoundingClientRect();
     tip(at.left + p.x, at.top + p.y, tell(p.v), [p.r.model, p.r.voice].filter(Boolean).join(', '),
-      `${clock(p.r.t, true)}, ${plural(p.r.chars, 'character')}`, ENDS[p.r.end][2]);
+      about(p.r)[1], ENDS[p.r.end][2]);
   };
   svg.addEventListener('pointermove', (e) => {
     const at = svg.getBoundingClientRect();

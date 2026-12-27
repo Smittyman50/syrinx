@@ -54,26 +54,52 @@
   <p id="notice" class="notice" role="status" hidden></p>
   <main>
     <div id="page-console" hidden>
+    <section id="speak" class="does" aria-labelledby="speak-name" hidden>
+    <h2 id="speak-name">Speaking <span id="speak-doing"></span></h2>
     <div class="hero">
       <figure>
-        <figcaption><h2>Speed <span id="fast-when">last request</span></h2></figcaption>
-        <p class="big"><b id="fast-big">–</b> <span>× real time</span></p>
-        <p id="fast-facts" class="facts"></p>
-        <div id="fast-plot" class="plot"></div>
+        <figcaption><h3>Speed <span id="speak-fast-when">last request</span></h3></figcaption>
+        <p class="big"><b id="speak-fast-big">–</b> <span>× real time</span></p>
+        <p id="speak-fast-facts" class="facts"></p>
+        <div id="speak-fast-plot" class="plot"></div>
       </figure>
       <figure>
-        <figcaption><h2>First sound <span id="soon-when">last request</span></h2></figcaption>
-        <p class="big"><b id="soon-big">–</b> <span>s</span></p>
-        <p id="soon-facts" class="facts"></p>
-        <div id="soon-plot" class="plot"></div>
+        <figcaption><h3>First sound <span id="speak-soon-when">last request</span></h3></figcaption>
+        <p class="big"><b id="speak-soon-big">–</b> <span>s</span></p>
+        <p id="speak-soon-facts" class="facts"></p>
+        <div id="speak-soon-plot" class="plot"></div>
       </figure>
       <figure>
-        <figcaption><h2>Sound <span id="long-when">last request</span></h2></figcaption>
-        <p class="big"><b id="long-big">–</b> <span>s</span></p>
-        <p id="long-facts" class="facts"></p>
-        <div id="long-plot" class="plot"></div>
+        <figcaption><h3>Sound <span id="speak-long-when">last request</span></h3></figcaption>
+        <p class="big"><b id="speak-long-big">–</b> <span>s</span></p>
+        <p id="speak-long-facts" class="facts"></p>
+        <div id="speak-long-plot" class="plot"></div>
       </figure>
     </div>
+    </section>
+    <section id="listen" class="does" aria-labelledby="listen-name" hidden>
+    <h2 id="listen-name">Listening <span id="listen-doing"></span></h2>
+    <div class="hero">
+      <figure>
+        <figcaption><h3>Speed <span id="listen-fast-when">last request</span></h3></figcaption>
+        <p class="big"><b id="listen-fast-big">–</b> <span>× real time</span></p>
+        <p id="listen-fast-facts" class="facts"></p>
+        <div id="listen-fast-plot" class="plot"></div>
+      </figure>
+      <figure>
+        <figcaption><h3>Time to text <span id="listen-soon-when">last request</span></h3></figcaption>
+        <p class="big"><b id="listen-soon-big">–</b> <span>s</span></p>
+        <p id="listen-soon-facts" class="facts"></p>
+        <div id="listen-soon-plot" class="plot"></div>
+      </figure>
+      <figure>
+        <figcaption><h3>Recording <span id="listen-long-when">last request</span></h3></figcaption>
+        <p class="big"><b id="listen-long-big">–</b> <span>s</span></p>
+        <p id="listen-long-facts" class="facts"></p>
+        <div id="listen-long-plot" class="plot"></div>
+      </figure>
+    </div>
+    </section>
     <nav class="tabs" aria-label="Console">
       <a href="#/console/requests">Requests <span id="n-requests"></span></a>
       <a href="#/console/stats">Stats</a>
@@ -105,7 +131,8 @@
 
     <section id="tab-stats" aria-label="Stats" hidden>
       <div class="lists">
-        <div><h2>Last request</h2><dl id="last"></dl></div>
+        <div id="last-spoken"><h2>Last spoken</h2><dl id="last"></dl></div>
+        <div id="last-heard"><h2>Last listened to</h2><dl id="last-listen"></dl></div>
         <div><h2>Best <span>of the requests kept</span></h2><dl id="best"></dl></div>
         <div><h2>Totals <span id="counting"></span></h2><dl id="totals"></dl></div>
       </div>
@@ -132,6 +159,14 @@
         <figure class="card">
           <figcaption><b>Speed</b><span>Seconds of sound made in each second. Below 1× it can't keep up with playback</span></figcaption>
           <div id="speed" class="plot"></div>
+        </figure>
+        <figure class="card listened">
+          <figcaption><b>Time to text</b><span>Seconds from the request to what was heard, with any wait. Log scale</span></figcaption>
+          <div id="until-text" class="plot"></div>
+        </figure>
+        <figure class="card listened">
+          <figcaption><b>Listening speed</b><span>Seconds of a recording listened to in each second</span></figcaption>
+          <div id="listening-speed" class="plot"></div>
         </figure>
         <figure class="card wide">
           <figcaption><b>Requests</b><span id="bucket"></span></figcaption>

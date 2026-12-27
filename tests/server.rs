@@ -1226,6 +1226,7 @@ async fn the_dashboard_shows_listening_as_its_own_kind() {
 
     let (_, data) = call(&b, "GET", "data", &look, json!({})).await;
     assert_eq!(data["engines"][1]["status"]["voices"], Value::Null);
+    assert_eq!((&data["engines"][0]["listens"], &data["engines"][1]["listens"]), (&json!(false), &json!(true)));
     let (heard, refused) = (&data["requests"]["recent"][0], &data["requests"]["recent"][1]);
     assert_eq!((&heard["kind"], &heard["end"], &heard["status"]), (&json!("listen"), &json!("done"), &json!(200)));
     assert_eq!((&heard["heard_seconds"], &heard["sound_seconds"]), (&json!(2.0), &json!(0.0)));
