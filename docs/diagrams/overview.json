@@ -1,0 +1,132 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "How Syrinx fits together",
+    "locale": "en",
+    "output": "out/overview.html",
+    "quality_profile": "showcase"
+  },
+  "layout": {
+    "mode": "auto"
+  },
+  "components": [
+    {
+      "id": "client",
+      "type": "external",
+      "label": "Client",
+      "sublabel": "Agent HQ, curl, your app"
+    },
+    {
+      "id": "browser",
+      "type": "frontend",
+      "label": "Browser",
+      "sublabel": "Dashboard"
+    },
+    {
+      "id": "api",
+      "type": "backend",
+      "label": "Syrinx",
+      "sublabel": "API, queues, dashboard"
+    },
+    {
+      "id": "keys",
+      "type": "security",
+      "label": "API keys",
+      "sublabel": "Hashes and permissions"
+    },
+    {
+      "id": "voices",
+      "type": "database",
+      "label": "Voice library",
+      "sublabel": "Recordings and texts"
+    },
+    {
+      "id": "qwen",
+      "type": "backend",
+      "label": "tts-server",
+      "sublabel": "Qwen3-TTS speaks"
+    },
+    {
+      "id": "zonos",
+      "type": "backend",
+      "label": "zonos3-server",
+      "sublabel": "ZONOS3-Mini speaks"
+    },
+    {
+      "id": "parakeet",
+      "type": "backend",
+      "label": "parakeet-server",
+      "sublabel": "Parakeet listens"
+    }
+  ],
+  "boundaries": [
+    {
+      "kind": "region",
+      "label": "Your server",
+      "wraps": [
+        "api",
+        "keys",
+        "voices",
+        "qwen",
+        "zonos",
+        "parakeet"
+      ]
+    },
+    {
+      "kind": "security-group",
+      "label": "Engines: local only",
+      "wraps": [
+        "qwen",
+        "zonos",
+        "parakeet"
+      ]
+    }
+  ],
+  "connections": [
+    {
+      "id": "client-api",
+      "from": "client",
+      "to": "api",
+      "label": "Text or sound, both ways",
+      "variant": "emphasis"
+    },
+    {
+      "id": "browser-api",
+      "from": "browser",
+      "to": "api",
+      "label": "Watch, manage"
+    },
+    {
+      "id": "api-keys",
+      "from": "api",
+      "to": "keys",
+      "label": "Check key",
+      "variant": "security"
+    },
+    {
+      "id": "api-voices",
+      "from": "api",
+      "to": "voices",
+      "label": "Read voice"
+    },
+    {
+      "id": "api-qwen",
+      "from": "api",
+      "to": "qwen",
+      "label": "Text to sound"
+    },
+    {
+      "id": "api-zonos",
+      "from": "api",
+      "to": "zonos",
+      "label": "Text to sound"
+    },
+    {
+      "id": "api-parakeet",
+      "from": "api",
+      "to": "parakeet",
+      "label": "Sound to text"
+    }
+  ]
+}

@@ -1,0 +1,169 @@
+{
+  "schema_version": 1,
+  "diagram_type": "sequence",
+  "meta": {
+    "title": "From text to speech",
+    "locale": "en",
+    "output": "out/speaking.html",
+    "quality_profile": "showcase",
+    "legend": {
+      "mode": "auto",
+      "entries": {
+        "emphasis": {
+          "label": "text or sound"
+        },
+        "return": {
+          "label": "answer"
+        },
+        "security": {
+          "label": "refused, and it ends here"
+        },
+        "default": {
+          "label": "step"
+        }
+      }
+    }
+  },
+  "participants": [
+    {
+      "id": "client",
+      "type": "external",
+      "label": "Client",
+      "sublabel": "Agent HQ, curl"
+    },
+    {
+      "id": "api",
+      "type": "backend",
+      "label": "Syrinx",
+      "sublabel": "API and queue"
+    },
+    {
+      "id": "voices",
+      "type": "database",
+      "label": "Voice library",
+      "sublabel": "Folder on disk"
+    },
+    {
+      "id": "engine",
+      "type": "backend",
+      "label": "Speech engine",
+      "sublabel": "Qwen or ZONOS"
+    }
+  ],
+  "segments": [
+    {
+      "from": 158,
+      "to": 294,
+      "label": "Check"
+    },
+    {
+      "from": 320,
+      "to": 388,
+      "label": "Wait for a turn"
+    },
+    {
+      "from": 414,
+      "to": 550,
+      "label": "Stream"
+    }
+  ],
+  "messages": [
+    {
+      "id": "ask",
+      "from": "client",
+      "to": "api",
+      "y": 180,
+      "label": "Text, voice, key",
+      "variant": "emphasis"
+    },
+    {
+      "id": "no",
+      "from": "api",
+      "to": "client",
+      "y": 214,
+      "label": "401 or 403: bad key",
+      "variant": "security"
+    },
+    {
+      "id": "find",
+      "from": "api",
+      "to": "voices",
+      "y": 248,
+      "label": "Look up voice",
+      "variant": "default"
+    },
+    {
+      "id": "voice",
+      "from": "voices",
+      "to": "api",
+      "y": 282,
+      "label": "Voice, its models",
+      "variant": "return"
+    },
+    {
+      "id": "busy",
+      "from": "api",
+      "to": "client",
+      "y": 342,
+      "label": "503: queue full",
+      "variant": "security"
+    },
+    {
+      "id": "say",
+      "from": "api",
+      "to": "engine",
+      "y": 376,
+      "label": "Text, on its turn",
+      "variant": "emphasis"
+    },
+    {
+      "id": "piece",
+      "from": "engine",
+      "to": "api",
+      "y": 436,
+      "label": "Piece of sound",
+      "variant": "return"
+    },
+    {
+      "id": "pcm",
+      "from": "api",
+      "to": "client",
+      "y": 470,
+      "label": "Sent on at once",
+      "variant": "emphasis"
+    },
+    {
+      "id": "last",
+      "from": "engine",
+      "to": "api",
+      "y": 504,
+      "label": "Last piece",
+      "variant": "return"
+    },
+    {
+      "id": "end",
+      "from": "api",
+      "to": "client",
+      "y": 538,
+      "label": "End of sound",
+      "variant": "return"
+    }
+  ],
+  "activations": [
+    {
+      "participant": "api",
+      "from": 180,
+      "to": 538
+    },
+    {
+      "participant": "voices",
+      "from": 248,
+      "to": 282
+    },
+    {
+      "participant": "engine",
+      "from": 376,
+      "to": 504
+    }
+  ]
+}

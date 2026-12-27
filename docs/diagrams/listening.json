@@ -1,0 +1,191 @@
+{
+  "schema_version": 1,
+  "diagram_type": "sequence",
+  "meta": {
+    "title": "From recording to text",
+    "locale": "en",
+    "output": "out/listening.html",
+    "quality_profile": "showcase",
+    "legend": {
+      "mode": "auto",
+      "entries": {
+        "emphasis": {
+          "label": "text or sound"
+        },
+        "return": {
+          "label": "answer"
+        },
+        "security": {
+          "label": "refused, and it ends here"
+        },
+        "default": {
+          "label": "step"
+        }
+      }
+    }
+  },
+  "participants": [
+    {
+      "id": "client",
+      "type": "external",
+      "label": "Client",
+      "sublabel": "Agent HQ, curl"
+    },
+    {
+      "id": "api",
+      "type": "backend",
+      "label": "Syrinx",
+      "sublabel": "API and queue"
+    },
+    {
+      "id": "temp",
+      "type": "database",
+      "label": "Temporary file",
+      "sublabel": "Private to Syrinx"
+    },
+    {
+      "id": "ffmpeg",
+      "type": "backend",
+      "label": "ffmpeg",
+      "sublabel": "Converts sound"
+    },
+    {
+      "id": "engine",
+      "type": "backend",
+      "label": "parakeet-server",
+      "sublabel": "Parakeet"
+    }
+  ],
+  "segments": [
+    {
+      "from": 158,
+      "to": 260,
+      "label": "Receive"
+    },
+    {
+      "from": 286,
+      "to": 490,
+      "label": "Convert"
+    },
+    {
+      "from": 516,
+      "to": 618,
+      "label": "Listen"
+    }
+  ],
+  "messages": [
+    {
+      "id": "ask",
+      "from": "client",
+      "to": "api",
+      "y": 180,
+      "label": "Recording, key",
+      "variant": "emphasis"
+    },
+    {
+      "id": "no",
+      "from": "api",
+      "to": "client",
+      "y": 214,
+      "label": "401 or 403: bad key",
+      "variant": "security"
+    },
+    {
+      "id": "save",
+      "from": "api",
+      "to": "temp",
+      "y": 248,
+      "label": "Save",
+      "variant": "default"
+    },
+    {
+      "id": "busy",
+      "from": "api",
+      "to": "client",
+      "y": 308,
+      "label": "503: queue full",
+      "variant": "security"
+    },
+    {
+      "id": "convert",
+      "from": "api",
+      "to": "ffmpeg",
+      "y": 342,
+      "label": "Convert, on its turn",
+      "variant": "default"
+    },
+    {
+      "id": "read",
+      "from": "ffmpeg",
+      "to": "temp",
+      "y": 376,
+      "label": "Read",
+      "variant": "default"
+    },
+    {
+      "id": "pcm",
+      "from": "ffmpeg",
+      "to": "api",
+      "y": 410,
+      "label": "16 kHz mono sound",
+      "variant": "return"
+    },
+    {
+      "id": "delete",
+      "from": "api",
+      "to": "temp",
+      "y": 444,
+      "label": "Delete",
+      "variant": "default"
+    },
+    {
+      "id": "bad",
+      "from": "api",
+      "to": "client",
+      "y": 478,
+      "label": "400: not sound",
+      "variant": "security"
+    },
+    {
+      "id": "hear",
+      "from": "api",
+      "to": "engine",
+      "y": 538,
+      "label": "WAV, 30 s at most",
+      "variant": "emphasis"
+    },
+    {
+      "id": "text",
+      "from": "engine",
+      "to": "api",
+      "y": 572,
+      "label": "Text of each piece",
+      "variant": "return"
+    },
+    {
+      "id": "json",
+      "from": "api",
+      "to": "client",
+      "y": 606,
+      "label": "Whole text",
+      "variant": "emphasis"
+    }
+  ],
+  "activations": [
+    {
+      "participant": "api",
+      "from": 180,
+      "to": 606
+    },
+    {
+      "participant": "ffmpeg",
+      "from": 342,
+      "to": 410
+    },
+    {
+      "participant": "engine",
+      "from": 538,
+      "to": 572
+    }
+  ]
+}

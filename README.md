@@ -4,6 +4,8 @@ A self-hosted speech server. It runs engines that speak, and ones that turn spee
 
 The server is written in Rust and is the only part on the network. Each engine is a program of its own that listens on this machine only. Syrinx starts it, watches it, starts it again when it stops, and lets requests wait their turn.
 
+![Clients and the dashboard reach Syrinx on your server. It checks the API key, reads the voice from the voice library, and passes the work to tts-server, zonos3-server or parakeet-server, which only listen on that machine.](docs/diagrams/overview.svg)
+
 It works with two engines that speak:
 
 | Adapter | Engine | Needs for a voice |
@@ -18,6 +20,18 @@ and one that listens:
 | `parakeet` | [parakeet.cpp](https://github.com/mudler/parakeet.cpp)'s `parakeet-server` with NVIDIA's [Parakeet TDT 0.6B v2](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v2), which knows English only | ffmpeg |
 
 A model is either kept loaded or loaded on demand. One that is kept loaded says a word in each voice when it starts, so that the first reply isn't slow. One that is loaded on demand is started by the first request, stops after ten minutes without one, and makes room when another needs its memory.
+
+## How a request goes through it
+
+**Speaking.** Syrinx checks the key and looks up the voice, which also says which models can use it. Then the request waits for its turn with the engine. Each piece of sound goes to the client as soon as it's made, so playback starts long before the last word is ready. (With `response_format` set to `wav`, the client gets one file at the end.)
+
+![The client sends text, a voice and its key. Syrinx refuses a bad key, looks up the voice, waits for a turn, sends the text to the engine, and passes on each piece of sound at once.](docs/diagrams/speaking.svg)
+
+**Listening.** The recording goes into a temporary file that only Syrinx can read. When it's the request's turn, ffmpeg turns it into the one format that Parakeet takes, and the file is deleted straight away, also when something goes wrong or the client hangs up. A long recording is cut at pauses into pieces of 30 seconds at most, and the client gets the whole text at once.
+
+![The client sends a recording and its key. Syrinx saves the recording in a temporary file, has ffmpeg convert it, deletes the file, sends the sound to parakeet-server in pieces, and answers with the whole text.](docs/diagrams/listening.svg)
+
+A request that can't be done ends at a red arrow. [API](#api) has all the statuses.
 
 ## Set it up
 
@@ -110,6 +124,8 @@ Open the server's address in a browser, such as `http://localhost:8880/`, and gi
 syrinx key add "My browser" --allow admin
 ```
 
+![The console: speed, time to the first sound and length of the last requests, a request that is being spoken, and the ones before it](docs/images/console.png)
+
 The **Console** has the speed, the time to the first sound and the length of the last requests, and below that:
 
 - **Requests**: what is being spoken or listened to, what is waiting, and what came before
@@ -119,6 +135,10 @@ The **Console** has the speed, the time to the first sound and the length of the
 - **Logs**: the last 1000 lines, or only the warnings. What the engines print is there for an `admin` only
 
 The **Requests** page lists the last 500 requests. Choose one to see what was sent, how long each part took and what went wrong. `j` and `k` go through them, `/` filters, `1` to `3` change the tab and `c` copies. On the console `1` to `5` do.
+
+![The Requests page: the list, and one recording with what was heard, its length and how long it took](docs/images/request.png)
+
+Both pictures show made-up requests to stand-ins for the engines, so the numbers say nothing about real speed.
 
 The menu at the top says what is loaded. Looking doesn't load a model. The history is only in memory, so it's empty after the program stops.
 
@@ -165,6 +185,8 @@ cargo test
 The tests start a stand-in for the engines ([examples/fake-tts-server.rs](examples/fake-tts-server.rs)), so they need no model and no GPU, but they do need ffmpeg. On Windows, `sh scripts/check-release.sh` also tests the Linux build, in Docker on a Linux machine that it reaches with the command in `LINUX_TEST_SSH`, such as `ssh me@testing`, and puts both programs in `dist/`.
 
 On Windows, Rust needs a linker: Microsoft's C++ Build Tools, or with the `x86_64-pc-windows-gnu` toolchain a complete MinGW-w64 such as `winget install BrechtSanders.WinLibs.POSIX.MSVCRT`.
+
+**The diagrams** are made with [Archify](https://github.com/tt-a1i/archify) from the `.json` files next to them in [docs/diagrams](docs/diagrams). After a change, run its `finalize` on the file and then its `export-svg.mjs` on the page that makes, with `dark` at the end.
 
 **A release** is a commit with a tag:
 
