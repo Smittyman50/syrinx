@@ -7,6 +7,7 @@ What changed in each release of Syrinx. A release page gets its notes from here.
 - Turns speech into text: `POST /v1/audio/transcriptions`, with NVIDIA's Parakeet on parakeet.cpp. A key that may `speak` may use it too
 - `GET /v1/models` says with `can_transcribe` which models listen
 - The dashboard shows what was listened to, how long it was and how long that took, with readouts and charts of its own next to those of speaking. Only an `admin` can see the text
+- The totals and the last 500 requests on the dashboard outlast a restart. They are saved in `stats.json` next to the voices folder, without any text
 
 ## 0.1.1 (2026-12-26)
 

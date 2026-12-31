@@ -865,6 +865,9 @@ async fn from_the_command_line() {
     // Killed, not asked to stop: the engine must not stay behind.
     let engine = engine_process(&b.log());
     assert!(is_running(engine));
+    let saved = |b: &Bench| std::fs::read_to_string(b.path("data/stats.json")).unwrap_or_default();
+    b.until("the stats are saved", |b| saved(b).contains(r#""key":"Agent HQ""#)).await;
+    assert!(!saved(&b).contains("Confidential"));
     server.kill().unwrap();
     server.wait().unwrap();
     b.until("the engine is gone", |_| !is_running(engine)).await;
@@ -875,6 +878,35 @@ async fn from_the_command_line() {
         assert!(!log.contains(secret), "{secret:?} is in the log");
     }
     assert!(b.path("data/voices/duke/recordings/01.wav").exists());
+}
+
+#[tokio::test]
+async fn the_stats_outlast_the_program() {
+    let mut b = Bench::start(&[("qwen", ""), LISTENER], json!({"text": "Meet me at noon."})).await;
+    let admin = KeyStore::open(&b.path("data/keys.json")).unwrap().add("admin", &[Permission::Admin]).unwrap();
+    b.until_loaded("parakeet", true).await;
+    b.add_duke().await;
+    b.say_as_duke().await.bytes().await.unwrap();
+    let wav = sound_file("a.wav", 2.0, true);
+    assert_eq!(b.hear(wav, "a.wav", &AS_AGENT_HQ).send().await.unwrap().status(), 200);
+    let (_, before) = call(&b, "GET", "data", &admin, json!({})).await;
+    assert_eq!(before["requests"]["totals"]["requests"], 2);
+
+    b.stop().await;
+    let file = std::fs::read_to_string(b.path("data/stats.json")).unwrap();
+    assert!(!file.contains("Hello") && !file.contains("noon") && !file.contains("Snake"), "{file}");
+    b.serve().await;
+    let (_, after) = call(&b, "GET", "data", &admin, json!({})).await;
+    assert_ne!(after["started"], before["started"]);
+    assert_eq!(after["counting_since"], before["counting_since"]);
+    for what in ["totals", "recent", "oldest"] {
+        assert_eq!(after["requests"][what], before["requests"][what]);
+    }
+    assert_eq!(call(&b, "GET", "requests/1", &admin, json!({})).await.0, 404);
+
+    b.say_as_duke().await.bytes().await.unwrap();
+    let (_, more) = call(&b, "GET", "data?after=2", &admin, json!({})).await;
+    assert_eq!((&more["requests"]["recent"][0]["id"], &more["requests"]["totals"]["requests"]), (&json!(3), &json!(3)));
 }
 
 /// The dashboard's calls that change something or show what is private, with their status and answer.

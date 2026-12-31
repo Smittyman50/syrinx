@@ -140,7 +140,9 @@ The **Requests** page lists the last 500 requests. Choose one to see what was se
 
 Both pictures show made-up requests to stand-ins for the engines, so the numbers say nothing about real speed.
 
-The menu at the top says what is loaded. Looking doesn't load a model. The history is only in memory, so it's empty after the program stops.
+The menu at the top says what is loaded. Looking doesn't load a model.
+
+**The totals and the last 500 requests** outlast a restart of Syrinx or of the machine. They are in `stats.json` next to the voices folder, which is written when a request ends, at most once every 5 seconds, and when Syrinx stops. It has the numbers and the names of keys, voices and models, but no text, and not what went wrong, because an engine's message could repeat the text. **Clear all** empties the list and leaves the totals. To count from zero, stop Syrinx and delete the file.
 
 **The text to speak, what was heard** and settings in words, such as `instructions`, can only be seen with an `admin` key, one request at a time. They are never logged or written to a file, and are gone after any restart, also one from the dashboard, and after **Clear all**.
 
@@ -210,7 +212,7 @@ Only a build of exactly the tagged commit calls itself `0.2.0`, on the dashboard
 | `src/recording.rs` | turns a recording to listen to into what the engines take |
 | `src/voices.rs` | the voice library and the import |
 | `src/keys.rs` | API keys |
-| `src/stats.rs` | what is remembered of each request |
+| `src/stats.rs` | what is remembered of each request, and the file with the numbers |
 | `src/logs.rs` | the last lines of the log |
 | `src/editor.rs` | what may be changed in the config file from the dashboard |
 | `src/dashboard.rs`, `src/dashboard/` | the dashboard, and the page itself |

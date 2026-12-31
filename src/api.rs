@@ -346,7 +346,7 @@ async fn speak(app: &Arc<App>, key: String, track: &Arc<Track>, body: Body) -> A
     };
     let sent = Arc::new(Sent { text: text.to_owned(), settings: request.options.clone() });
     track.note(|r| r.sent = Some(sent));
-    track.note(|r| r.format = Some(if as_wav { "wav" } else { "pcm" }));
+    track.note(|r| r.format = Some(if as_wav { "wav" } else { "pcm" }.into()));
     if request.speed.is_some_and(|s| s != 1.0) {
         return Err(ApiError::bad("'speed' can only be 1"));
     }
@@ -622,7 +622,7 @@ async fn transcribe(app: &Arc<App>, key: String, track: &Arc<Track>, request: Re
         Some("text") => true,
         Some(_) => return Err(ApiError::bad("'response_format' can be json or text")),
     };
-    track.note(|r| r.format = Some(if as_text { "text" } else { "json" }));
+    track.note(|r| r.format = Some(if as_text { "text" } else { "json" }.into()));
 
     // From here on, a client that hangs up drops this function where it is, and its turn and the recording
     // with it. The recording is only converted once it's its turn: that keeps ffmpeg to one for each slot.

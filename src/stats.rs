@@ -1,34 +1,58 @@
 //! What the dashboard shows of the requests to speak and to listen: how long they took and how they ended.
-//! Never the text itself, except to an `admin`. Only in memory: the text is gone after any restart, and the rest with the
-//! program.
+//! Never the text itself, except to an `admin`. The numbers are also in a file, so that they outlast the program. The
+//! text is only in memory, and gone after any restart.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use anyhow::{Context, Result};
 use jiff::Timestamp;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use tokio::sync::Notify;
 use tokio::time::Instant;
+
+use crate::fsutil;
 
 /// How many finished requests are remembered.
 const KEEP: usize = 500;
 /// An engine's own words can be long.
 const MAX_PROBLEM: usize = 300;
-
-pub struct Stats {
-    /// When counting began.
-    pub since: Timestamp,
-    inner: Mutex<Inner>,
-}
-
-impl Default for Stats {
-    fn default() -> Stats {
-        Stats { since: Timestamp::now(), inner: Mutex::default() }
-    }
-}
+/// The least time between two writes of the file.
+const SAVE_EVERY: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
+pub struct Stats {
+    inner: Mutex<Inner>,
+    /// Held while the file is written. Without a file, everything is only in memory.
+    file: Mutex<Option<StatsFile>>,
+    changed: Notify,
+}
+
+struct StatsFile {
+    path: PathBuf,
+    /// The last write failed, and the log says so.
+    failed: bool,
+}
+
+/// What is in the file.
+#[derive(Serialize, Deserialize)]
+struct Saved {
+    since: Timestamp,
+    begun: u64,
+    ended: u64,
+    totals: Totals,
+    /// Read one by one, so that one this version can't read doesn't cost the others.
+    recent: Vec<Value>,
+}
+
 struct Inner {
+    /// When counting began.
+    since: Timestamp,
     begun: u64,
     active: BTreeMap<u64, Request>,
     ended: u64,
@@ -36,7 +60,21 @@ struct Inner {
     totals: Totals,
 }
 
-#[derive(Debug, Clone, Copy, Default, Serialize)]
+impl Default for Inner {
+    fn default() -> Inner {
+        Inner {
+            since: Timestamp::now(),
+            begun: 0,
+            active: BTreeMap::new(),
+            ended: 0,
+            recent: VecDeque::new(),
+            totals: Totals::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Totals {
     pub requests: u64,
     pub failed: u64,
@@ -50,7 +88,7 @@ pub struct Totals {
     pub listening_ms: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
     /// Text into speech.
@@ -59,7 +97,7 @@ pub enum Kind {
     Listen,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum End {
     Done,
@@ -84,7 +122,7 @@ impl std::fmt::Debug for Sent {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Request {
     /// Counts the requests in the order they came.
     pub id: u64,
@@ -98,7 +136,7 @@ pub struct Request {
     pub model: Option<String>,
     /// The model the request named, which can be an alias.
     pub asked_for: Option<String>,
-    pub format: Option<&'static str>,
+    pub format: Option<Cow<'static, str>>,
     /// The other settings it came with. See [`settings`].
     pub settings: Map<String, Value>,
     #[serde(skip)]
@@ -139,6 +177,55 @@ pub struct Snapshot {
 }
 
 impl Stats {
+    /// Go on from what is in this file, and write to it from now on. Before the first request.
+    pub fn open(&self, path: &Path) -> Result<()> {
+        let mut file = self.file.lock().unwrap();
+        match std::fs::read(path) {
+            Ok(data) => match serde_json::from_slice(&data) {
+                Ok(saved) => self.inner.lock().unwrap().go_on_from(saved),
+                Err(e) => {
+                    let aside = path.with_extension("damaged.json");
+                    std::fs::rename(path, &aside).with_context(|| format!("{} is damaged", path.display()))?;
+                    tracing::warn!("the saved stats can't be read, so they begin again; {}: {e}", aside.display());
+                }
+            },
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("can't read {}", path.display())),
+        }
+        *file = Some(StatsFile { path: path.to_owned(), failed: false });
+        Ok(())
+    }
+
+    /// Write the file soon after each change, until this is dropped.
+    pub async fn keep_saving(self: Arc<Self>) {
+        loop {
+            self.changed.notified().await;
+            let stats = self.clone();
+            let _ = tokio::task::spawn_blocking(move || stats.save()).await;
+            tokio::time::sleep(SAVE_EVERY).await;
+        }
+    }
+
+    pub fn save(&self) {
+        let mut file = self.file.lock().unwrap();
+        let Some(StatsFile { path, failed }) = &mut *file else { return };
+        let saved = self.inner.lock().unwrap().to_save();
+        let data = serde_json::to_vec(&saved).expect("numbers and names");
+        match fsutil::write_atomic(path, &data) {
+            Ok(()) => *failed = false,
+            Err(e) => {
+                if !std::mem::replace(failed, true) {
+                    tracing::warn!("can't write the stats to {}: {e}", path.display());
+                }
+            }
+        }
+    }
+
+    /// When counting began.
+    pub fn counting_since(&self) -> Timestamp {
+        self.inner.lock().unwrap().since
+    }
+
     pub fn begin(self: &Arc<Self>, kind: Kind, key: &str) -> Arc<Track> {
         let mut inner = self.inner.lock().unwrap();
         inner.begun += 1;
@@ -189,6 +276,7 @@ impl Stats {
 
     pub fn clear(&self) {
         self.inner.lock().unwrap().recent.clear();
+        self.changed.notify_one();
     }
 
     /// Keep the numbers, but nothing that was sent.
@@ -196,6 +284,31 @@ impl Stats {
         let mut inner = self.inner.lock().unwrap();
         let Inner { active, recent, .. } = &mut *inner;
         active.values_mut().chain(recent).for_each(|r| r.sent = None);
+    }
+}
+
+impl Inner {
+    fn to_save(&self) -> Saved {
+        let row = |r: &Request| {
+            // An engine's own words could repeat the text. `sent` is never written anywhere.
+            let row = Request { problem: None, sent: None, ..r.clone() };
+            serde_json::to_value(row).expect("numbers and names")
+        };
+        Saved {
+            since: self.since,
+            begun: self.begun,
+            ended: self.ended,
+            totals: self.totals,
+            recent: self.recent.iter().map(row).collect(),
+        }
+    }
+
+    fn go_on_from(&mut self, saved: Saved) {
+        self.since = saved.since;
+        self.begun = saved.begun;
+        self.ended = saved.ended;
+        self.totals = saved.totals;
+        self.recent = saved.recent.into_iter().filter_map(|r| serde_json::from_value(r).ok()).collect();
     }
 }
 
@@ -256,6 +369,7 @@ impl Drop for Track {
         if inner.recent.len() > KEEP {
             inner.recent.pop_front();
         }
+        self.stats.changed.notify_one();
     }
 }
 
@@ -307,6 +421,73 @@ mod tests {
         stats.clear();
         assert_eq!((stats.since(0).recent.len(), stats.since(0).oldest), (0, 2));
         assert_eq!(stats.since(0).totals.requests, 1);
+    }
+
+    #[test]
+    fn the_numbers_outlast_the_program_but_the_text_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stats.json");
+        let open = || {
+            let stats = Arc::new(Stats::default());
+            stats.open(&path).unwrap();
+            stats
+        };
+        let stats = open();
+        let speak = stats.begin(Kind::Speak, "a");
+        speak.note(|r| {
+            r.sent = Some(Arc::new(Sent { text: "secret".into(), settings: Map::new() }));
+            r.format = Some("pcm".into());
+            (r.chars, r.sound_seconds, r.speaking_ms) = (6, 1.5, Some(500));
+        });
+        speak.end(End::Failed, Some("can't say secret"));
+        drop(speak);
+        let listen = stats.begin(Kind::Listen, "b");
+        listen.note(|r| (r.heard_seconds, r.listening_ms) = (Some(2.25), Some(100)));
+        listen.end(End::Done, None);
+        drop(listen);
+        let (since, before) = (stats.counting_since(), stats.since(0));
+        stats.save();
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("secret"));
+
+        let stats = open();
+        let after = stats.since(0);
+        assert_eq!(stats.counting_since(), since);
+        assert_eq!(json!(after.totals), json!(before.totals));
+        assert_eq!((after.totals.sound_seconds, after.totals.heard_seconds), (1.5, 2.25));
+        assert_eq!(json!(after.recent[1]), json!(before.recent[1]));
+        let failed = &after.recent[0];
+        assert_eq!((failed.end, failed.format.as_deref(), &failed.problem), (Some(End::Failed), Some("pcm"), &None));
+        assert!(stats.sent(1).is_none());
+        // The next one doesn't get a number that is taken.
+        drop(stats.begin(Kind::Speak, "c"));
+        let now = stats.since(2);
+        assert_eq!((now.recent[0].id, now.recent[0].number, now.totals.requests), (3, 3, 3));
+
+        stats.clear();
+        stats.save();
+        let after = open().since(0);
+        assert_eq!((after.recent.len(), after.oldest, after.totals.requests), (0, 4, 3));
+    }
+
+    #[test]
+    fn a_damaged_file_is_put_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stats.json");
+        std::fs::write(&path, "{\"since").unwrap();
+        let stats = Arc::new(Stats::default());
+        stats.open(&path).unwrap();
+        drop(stats.begin(Kind::Speak, "a"));
+        stats.save();
+        assert_eq!(std::fs::read_to_string(dir.path().join("stats.damaged.json")).unwrap(), "{\"since");
+
+        // A request from another version is left out, and the rest stays.
+        let mut saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        saved["recent"].as_array_mut().unwrap().push(json!({"kind": "sing"}));
+        saved["totals"].as_object_mut().unwrap().remove("listening_ms");
+        std::fs::write(&path, saved.to_string()).unwrap();
+        let stats = Arc::new(Stats::default());
+        stats.open(&path).unwrap();
+        assert_eq!((stats.since(0).recent.len(), stats.since(0).totals.requests), (1, 1));
     }
 
     #[test]

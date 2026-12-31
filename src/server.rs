@@ -79,17 +79,30 @@ pub async fn serve(host: Arc<Host>, stop: CancellationToken) -> Result<()> {
 }
 
 /// The same from the point where it listens.
-pub async fn serve_on(host: Arc<Host>, mut text: String, begun: Begun, stop: CancellationToken) -> Result<()> {
+pub async fn serve_on(host: Arc<Host>, text: String, begun: Begun, stop: CancellationToken) -> Result<()> {
+    let file = Config::parse(&text, &host.file.base)?.stats_file();
+    // Not worth refusing to speak over.
+    if let Err(e) = host.stats.open(&file) {
+        tracing::warn!("the stats are only kept until the program stops: {e:#}");
+    }
+    let saving = tokio::spawn(host.stats.clone().keep_saving());
+    let result = run_again_and_again(&host, text, begun, stop).await;
+    saving.abort();
+    host.stats.save();
+    result
+}
+
+async fn run_again_and_again(host: &Arc<Host>, mut text: String, begun: Begun, stop: CancellationToken) -> Result<()> {
     let Begun { mut listener, mut asked } = begun;
     loop {
         let at = listener.local_addr()?;
-        if !run(&host, &text, listener, &stop).await? {
+        if !run(host, &text, listener, &stop).await? {
             return Ok(());
         }
         host.stats.forget_sent();
         tracing::info!("starting again with the config file as it is now");
         let new = match host.file.read() {
-            Ok(new) => begin(&host, &new, Some((asked, at))).await.map(|begun| (new, begun)),
+            Ok(new) => begin(host, &new, Some((asked, at))).await.map(|begun| (new, begun)),
             Err(e) => Err(e),
         };
         let begun = match new {
@@ -99,7 +112,7 @@ pub async fn serve_on(host: Arc<Host>, mut text: String, begun: Begun, stop: Can
             }
             Err(e) => {
                 tracing::error!("that failed, so it goes on with the settings from before: {e:#}");
-                begin(&host, &text, Some((asked, at))).await?
+                begin(host, &text, Some((asked, at))).await?
             }
         };
         Begun { listener, asked } = begun;

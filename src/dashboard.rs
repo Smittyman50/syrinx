@@ -99,7 +99,7 @@ async fn data(
         "version": crate::VERSION,
         "started": app.started,
         "now": jiff::Timestamp::now(),
-        "counting_since": host.stats.since,
+        "counting_since": host.stats.counting_since(),
         "memory": process::memory(),
         "processor": {
             "busy": host.processor.busy(),

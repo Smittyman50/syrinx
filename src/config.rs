@@ -131,6 +131,11 @@ impl Config {
         self.server.keys_file.as_deref().expect("set by parse")
     }
 
+    /// Next to the voices folder too. Syrinx can write there, as it makes that folder.
+    pub fn stats_file(&self) -> PathBuf {
+        self.server.voices_dir.with_file_name("stats.json")
+    }
+
     fn check(&self) -> Result<()> {
         ensure!(
             self.engines.contains_key(&self.server.default_engine),

@@ -912,7 +912,8 @@ function detail(r) {
   for (const b of $('detail').querySelectorAll('[role=tab]')) b.setAttribute('aria-selected', String(b.value === part));
   $('copy-sent').hidden = part === 'timing' || (part === 'read' && !s?.text);
   $('copy-sent').textContent = 'Copy';
-  const problem = r.problem ? make('p', { className: 'notice' }, r.problem) : null;
+  const told = r.problem ?? (failed(r) ? 'What went wrong is only kept until Syrinx stops.' : null);
+  const problem = told ? make('p', { className: 'notice' }, told) : null;
   const why = !admin ? 'Only an admin key can see the text.'
     : listens(r) && r.end && r.end !== 'done' ? 'There is no text, because it didn\'t get to the end.' : s ? s.why ?? null
     : listens(r) && !r.end ? 'The text comes when it has listened.' : 'Fetching the text.';
@@ -1183,12 +1184,12 @@ function history(always) {
   const range = Number($('range').value) * 1000;
   const only = $('model').value;
   const all = done.map((r) => ({ ...r, t: Date.parse(r.at) }));
-  // Nothing is known from before the server started.
-  const from = Math.min(now - 60000, Math.max(Date.parse(started), range ? now - range : Math.min(...all.map((r) => r.t))));
+  // Nothing is known from before counting began.
+  const from = Math.min(now - 60000, Math.max(Date.parse(latest.counting_since), range ? now - range : Math.min(...all.map((r) => r.t))));
   const list = all.filter((r) => r.t >= from && (!only || r.model === only));
   const heard = list.filter((r) => r.listening_ms !== null);
 
-  $('kept').textContent = `The last 500 requests are kept until the program stops. There are ${done.length} now.`;
+  $('kept').textContent = `The last 500 requests are kept, also when Syrinx stops. There are ${done.length} now.`;
   const count = (end) => list.filter((r) => r.end === end).length;
   const tiles = [
     ['Requests', list.length.toLocaleString()],
