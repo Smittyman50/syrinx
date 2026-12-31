@@ -108,6 +108,15 @@ Other fields, such as `prompt` and `language`, are accepted and ignored. The rec
 curl http://localhost:8880/v1/audio/transcriptions -H "Authorization: Bearer $KEY" -F file=@question.webm
 ```
 
+**From Obsidian**, with the plugin [Whisper](https://github.com/nikdanilov/whisper-obsidian-plugin), set in its settings:
+
+- **API URL**: `http://<server>:8880/v1/audio/transcriptions`
+- **API key**: a key that may `speak`
+- **Model**: the name of the model that listens, such as `parakeet`, or one of its `aliases`
+- **Response format**: `json`
+
+Only Obsidian may do this from a web page, and only listen. Another page can't read the answers.
+
 **Adding a voice** takes `name`, `wav_b64` (a WAV file) and `ref_text` (what is said in the recording). Without `ref_text`, or with a recording longer than 30 seconds, only ZONOS can use the voice. `models` in the list of voices says which can. Optional are `default_model`, `person` (whose voice it is) and `agreed_on` (a date). A `default_model` that can't use the recording is refused, and nothing is saved. Names are kept in lowercase. A name that exists is replaced.
 
 ```

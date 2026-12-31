@@ -8,6 +8,7 @@ use axum::body::{Body, to_bytes};
 use axum::extract::multipart::{Field, MultipartError};
 use axum::extract::{DefaultBodyLimit, FromRequest, Multipart, Path, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use base64::Engine as _;
@@ -56,15 +57,52 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/health", get(health))
         .route("/v1/models", get(models))
         .route("/v1/audio/speech", post(speech))
-        .route("/v1/audio/transcriptions", post(transcriptions).layer(upload))
+        .route(
+            "/v1/audio/transcriptions",
+            post(transcriptions).options(preflight).layer(upload).layer(middleware::from_fn(let_obsidian_read)),
+        )
         .route("/v1/audio/voices", get(voices).post(add_voice))
         .route("/v1/audio/voices/{name}", delete(delete_voice))
         .merge(dashboard::routes())
-        .method_not_allowed_fallback(|| async {
-            ApiError::new(StatusCode::METHOD_NOT_ALLOWED, "this address doesn't take that method")
-        })
+        .method_not_allowed_fallback(|| async { wrong_method() })
         .fallback(|| async { ApiError::new(StatusCode::NOT_FOUND, "there is nothing at this address") })
         .with_state(app)
+}
+
+// --------------------------------------------------------------------- Obsidian
+
+/// Where Obsidian's own page comes from: on a computer, on an iPhone or iPad, and on Android. Its plugins
+/// ask as a web page does, so it only lets them send a key and read the answer if the server names it.
+const OBSIDIAN: [&str; 3] = ["app://obsidian.md", "capacitor://localhost", "http://localhost"];
+
+fn obsidian(headers: &HeaderMap) -> Option<HeaderValue> {
+    headers.get(header::ORIGIN).filter(|o| OBSIDIAN.iter().any(|page| *o == page)).cloned()
+}
+
+/// Every answer needs this, also an error, or a plugin can't tell what went wrong. Who isn't a web page
+/// sends no `Origin`, and gets the answer as it is.
+async fn let_obsidian_read(request: Request, next: Next) -> Response {
+    let page = obsidian(request.headers());
+    let mut response = next.run(request).await;
+    if let Some(page) = page {
+        response.headers_mut().insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, page);
+        response.headers_mut().insert(header::VARY, HeaderValue::from_static("Origin"));
+    }
+    response
+}
+
+/// Obsidian asks this before it sends a recording. It comes without the key, so it gives nothing away.
+async fn preflight(headers: HeaderMap) -> Answer {
+    obsidian(&headers).ok_or_else(wrong_method)?;
+    let allowed = [
+        (header::ACCESS_CONTROL_ALLOW_METHODS, "POST"),
+        (header::ACCESS_CONTROL_ALLOW_HEADERS, "authorization, content-type"),
+    ];
+    Ok((StatusCode::NO_CONTENT, allowed).into_response())
+}
+
+fn wrong_method() -> ApiError {
+    ApiError::new(StatusCode::METHOD_NOT_ALLOWED, "this address doesn't take that method")
 }
 
 // --------------------------------------------------------------------- errors

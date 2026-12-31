@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use futures_util::StreamExt;
 use reqwest::multipart::{Form, Part};
-use reqwest::{Client, RequestBuilder, Response};
+use reqwest::{Client, Method, RequestBuilder, Response};
 use serde_json::{Value, json};
 use syrinx::audio::Sound;
 use syrinx::keys::{KeyStore, Permission};
@@ -1096,6 +1096,52 @@ async fn listens_as_agent_hq_asks() {
     assert!(plain.headers()["content-type"].to_str().unwrap().starts_with("text/plain"));
     assert_eq!(plain.text().await.unwrap(), "Are my servers up?\n");
     assert_eq!(b.hear(wav, "a.wav", &[]).send().await.unwrap().status(), 200);
+}
+
+#[tokio::test]
+async fn obsidian_may_listen_and_other_pages_may_not() {
+    let b = Bench::start(&[("qwen", ""), LISTENER], json!({})).await;
+    b.until_loaded("parakeet", true).await;
+    let before = |path: &str, page: &str| {
+        let ask = b.http.request(Method::OPTIONS, format!("{}{path}", b.url)).header("origin", page);
+        ask.header("access-control-request-method", "POST").header("access-control-request-headers", "authorization")
+    };
+    let allowed = |r: &Response| r.headers().get("access-control-allow-origin").map(|v| v.to_str().unwrap().to_owned());
+    let listening = "/v1/audio/transcriptions";
+    let wav = sound_file("a.webm", 1.0, true);
+
+    for page in ["app://obsidian.md", "capacitor://localhost", "http://localhost"] {
+        // Without a key, because that is how it's asked.
+        let may = before(listening, page).send().await.unwrap();
+        assert_eq!((may.status().as_u16(), allowed(&may).as_deref()), (204, Some(page)));
+        assert!(may.headers()["access-control-allow-headers"].to_str().unwrap().contains("authorization"));
+        let heard =
+            b.hear(wav.clone(), "a.webm", &[("model", "parakeet")]).header("origin", page).send().await.unwrap();
+        assert_eq!((heard.status().as_u16(), allowed(&heard).as_deref()), (200, Some(page)));
+        assert_eq!(heard.json::<Value>().await.unwrap(), json!({"text": "Are my servers up?"}));
+    }
+    // It can read what went wrong too.
+    let page = "app://obsidian.md";
+    let wrong = b.hear(wav.clone(), "a.webm", &[("model", "nobody")]).header("origin", page).send().await.unwrap();
+    assert_eq!((wrong.status().as_u16(), allowed(&wrong).as_deref()), (404, Some(page)));
+    let no_key = b.http.post(format!("{}{listening}", b.url)).header("origin", page).send().await.unwrap();
+    assert_eq!((no_key.status().as_u16(), allowed(&no_key).as_deref()), (401, Some(page)));
+
+    // Not another page, and nothing else on this server.
+    for page in ["https://example.com", "http://localhost:3000", "app://obsidian.md.example.com", "null"] {
+        let may = before(listening, page).send().await.unwrap();
+        assert_eq!((may.status().as_u16(), allowed(&may)), (405, None), "{page}");
+        let heard = b.hear(wav.clone(), "a.webm", &AS_AGENT_HQ).header("origin", page).send().await.unwrap();
+        assert_eq!(allowed(&heard), None, "{page}");
+    }
+    for path in ["/v1/audio/speech", "/v1/audio/voices", "/v1/models", "/dashboard/data", "/dashboard/keys"] {
+        let may = before(path, page).send().await.unwrap();
+        assert_eq!((may.status().as_u16(), allowed(&may)), (405, None), "{path}");
+        assert_eq!(allowed(&b.get(path).header("origin", page).send().await.unwrap()), None, "{path}");
+    }
+    // Agent HQ isn't a page: its answers are as they were.
+    let heard = b.hear(wav, "a.webm", &AS_AGENT_HQ).send().await.unwrap();
+    assert_eq!((allowed(&heard), heard.headers().get("vary")), (None, None));
 }
 
 #[tokio::test]
