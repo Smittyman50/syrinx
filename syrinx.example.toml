@@ -9,6 +9,8 @@ default_engine = "qwen"
 # require_keys = false                      # lets anyone who can reach the server use it
 # max_text_chars = 10000
 # max_upload_mb = 40
+# live_idle_seconds = 60                    # a live session that sends nothing for this long is closed
+# live_max_minutes = 60                     # how long one live session can be open
 
 # The name after "engines." is the model's name in the API.
 [engines.qwen]
@@ -45,6 +47,21 @@ keep_loaded = true            # false: loaded by the first request, and stopped 
 # threads = 8                 # processor threads; the default is 8, or all there are if that's fewer
 # gpu_device = "CUDA0"        # for device = "gpu"
 # ffmpeg = "/usr/bin/ffmpeg"  # when it isn't on the PATH
+# extra_args = []
+
+# A model that listens live: text comes while somebody is still speaking. README.md says how to build it.
+# [engines.parakeet-live]
+# adapter = "parakeet-live"
+# program = "/opt/parakeet/parakeet-live"
+# model = "/opt/parakeet/models/nemotron-3.5-asr-streaming-0.6b-q8_0.gguf"
+# device = "cpu"
+# slots = 1                   # sessions open at the same time; one more is refused
+# keep_loaded = true
+# memory_gb = 1.5
+# Only for the parakeet-live adapter:
+# threads = 8                 # processor threads; the default is 8, or all there are if that's fewer
+# gpu_device = "CUDA0"        # for device = "gpu"
+# language = "en"             # when a session names none
 # extra_args = []
 
 # A second model that speaks. It needs ffmpeg on this machine.

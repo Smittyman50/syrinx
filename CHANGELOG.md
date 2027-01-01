@@ -5,8 +5,9 @@ What changed in each release of Syrinx. A release page gets its notes from here.
 ## Unreleased
 
 - Turns speech into text: `POST /v1/audio/transcriptions`, with NVIDIA's Parakeet on parakeet.cpp. A key that may `speak` may use it too
+- Turns speech into text while somebody is still speaking: a WebSocket at `GET /v1/realtime?intent=transcription`, with the event names of OpenAI's realtime transcription and NVIDIA's Nemotron 3.5 ASR Streaming. Its engine, `parakeet-live`, is in `engines/`
 - Obsidian's Whisper plugin can send recordings to it: `POST /v1/audio/transcriptions` answers Obsidian's question whether its page may (CORS)
-- `GET /v1/models` says with `can_transcribe` which models listen
+- `GET /v1/models` says with `can_transcribe` which models listen, and with `can_transcribe_live` which ones listen live
 - The dashboard shows what was listened to, how long it was and how long that took, with readouts and charts of its own next to those of speaking. Only an `admin` can see the text
 - The totals and the last 500 requests on the dashboard outlast a restart. They are saved in `stats.json` next to the voices folder, without any text
 

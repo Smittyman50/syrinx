@@ -183,6 +183,8 @@ impl Drop for Lease {
 pub enum Unavailable {
     #[error("too many requests are waiting for it")]
     Busy,
+    #[error("it is busy with another session")]
+    InUse,
     #[error("it is still loading")]
     Loading,
     #[error("it isn't running: {0}")]
@@ -284,6 +286,25 @@ impl Engine {
         let slot = self.slots.clone().acquire_owned().await.expect("never closed");
         // It may have been restarted during the wait.
         Ok(Lease { instance: self.ready().await?, used: self.used.clone(), _slot: slot })
+    }
+
+    /// Wait for a turn, but hardly for others to finish: a live session can take an hour.
+    pub async fn lease_soon(&self, patience: Duration) -> Result<Lease, Unavailable> {
+        self.ready().await?;
+        let slot = timeout(patience, self.slots.clone().acquire_owned()).await.map_err(|_| Unavailable::InUse)?;
+        let slot = slot.expect("never closed");
+        Ok(Lease { instance: self.ready().await?, used: self.used.clone(), _slot: slot })
+    }
+
+    /// Whether this run of its program is the one that is going on.
+    pub fn has(&self, instance: &Arc<Instance>) -> bool {
+        matches!(&*self.state.borrow(), State::Ready(now) if Arc::ptr_eq(now, instance))
+    }
+
+    /// Returns when this run of its program has ended.
+    pub async fn gone(&self, instance: &Arc<Instance>) {
+        let other = |s: &State| !matches!(s, State::Ready(now) if Arc::ptr_eq(now, instance));
+        let _ = self.state.subscribe().wait_for(other).await;
     }
 
     async fn ready(&self) -> Result<Arc<Instance>, Unavailable> {

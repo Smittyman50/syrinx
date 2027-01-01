@@ -37,7 +37,7 @@ struct Options {
 }
 
 /// More than the machine has would make it many times slower.
-fn threads() -> usize {
+pub fn threads() -> usize {
     std::thread::available_parallelism().map_or(4, |n| n.get().min(8))
 }
 
@@ -96,13 +96,30 @@ impl Parakeet {
 
 /// The message in an error answer, which has the shape of OpenAI's. Never the client's fault: the request
 /// is ours.
-async fn why(response: reqwest::Response) -> EngineError {
+pub async fn why(response: reqwest::Response) -> EngineError {
     let status = response.status();
     let body: Value = response.json().await.unwrap_or_default();
     EngineError::Failed(match body["error"]["message"].as_str() {
         Some(m) => m.chars().take(300).collect(),
         None => format!("it answered {status}"),
     })
+}
+
+/// Tells parakeet.cpp where to run.
+pub fn device(placement: Placement, gpu: Option<&str>) -> Vec<(OsString, OsString)> {
+    let device = match placement {
+        Placement::Cpu => Some("cpu"),
+        Placement::Gpu => gpu,
+        Placement::Best => None,
+    };
+    device.map(|d| ("PARAKEET_DEVICE".into(), d.into())).into_iter().collect()
+}
+
+/// What parakeet.cpp's programs are known to print. They don't print what they heard, and should they ever,
+/// that won't get into the log.
+pub fn may_be_logged(line: &str) -> bool {
+    let known = ["parakeet-server: ", "[parakeet] ", "ggml", "usage:", "unknown arg:", "missing value for"];
+    known.iter().any(|k| line.starts_with(k)) || line.contains("error while loading shared libraries")
 }
 
 #[async_trait]
@@ -157,12 +174,7 @@ impl Adapter for Parakeet {
     }
 
     fn environment(&self, placement: Placement, _: &str) -> Vec<(OsString, OsString)> {
-        let device = match placement {
-            Placement::Cpu => Some("cpu"),
-            Placement::Gpu => self.options.gpu_device.as_deref(),
-            Placement::Best => None,
-        };
-        device.map(|d| ("PARAKEET_DEVICE".into(), d.into())).into_iter().collect()
+        device(placement, self.options.gpu_device.as_deref())
     }
 
     fn ffmpeg(&self) -> &Path {
@@ -182,12 +194,7 @@ impl Adapter for Parakeet {
     }
 
     fn log_filter(&self) -> fn(&str) -> bool {
-        // Only what it is known to print. It doesn't print what it heard, and should it ever, that won't
-        // get into the log.
-        |line| {
-            let known = ["parakeet-server: ", "[parakeet] ", "ggml", "usage:", "unknown arg:", "missing value for"];
-            known.iter().any(|k| line.starts_with(k)) || line.contains("error while loading shared libraries")
-        }
+        may_be_logged
     }
 }
 

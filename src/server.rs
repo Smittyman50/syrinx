@@ -10,6 +10,7 @@ use axum::serve::ListenerExt;
 use futures_util::FutureExt;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 use crate::adapters;
 use crate::api::{self, App};
@@ -162,6 +163,7 @@ async fn run(host: &Arc<Host>, text: &str, listener: TcpListener, stop: &Cancell
         engines.iter().map(|e| tokio::spawn(e.clone().run(library.clone(), stop_engines.clone()))).collect();
     tracing::info!("syrinx {} listens on {} with {} voices", crate::VERSION, listener.local_addr()?, voices.len());
 
+    let (stopping, live) = (CancellationToken::new(), TaskTracker::new());
     let app = Arc::new(App {
         config: config.server,
         keys,
@@ -171,21 +173,26 @@ async fn run(host: &Arc<Host>, text: &str, listener: TcpListener, stop: &Cancell
         host: host.clone(),
         config_revision: editor::revision(text),
         again: again.clone(),
+        stopping: stopping.clone(),
+        live: live.clone(),
     });
     // Small pieces of sound have to leave at once.
     let listener = listener.tap_io(|socket| {
         let _ = socket.set_nodelay(true);
     });
     let over = {
-        let (stop, again) = (stop.clone(), again.clone());
+        let (stop, again, stopping) = (stop.clone(), again.clone(), stopping.clone());
         async move {
             tokio::select! { () = stop.cancelled() => {}, () = again.cancelled() => {} }
+            stopping.cancel();
         }
         .shared()
     };
     let serving = axum::serve(listener, api::router(app.clone())).with_graceful_shutdown(over.clone());
+    // It doesn't know of WebSockets that are open.
+    live.close();
     let result = tokio::select! {
-        result = serving.into_future() => result,
+        result = async { let result = serving.into_future().await; live.wait().await; result } => result,
         () = async { over.await; tokio::time::sleep(FINISH).await } => Ok(()),
     };
     stop_engines.cancel();

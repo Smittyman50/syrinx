@@ -17,6 +17,9 @@ use tokio::task::JoinHandle;
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 
+#[path = "server/live.rs"]
+mod live;
+
 /// Cargo builds the examples along with the tests, in a folder next to the program's.
 fn fake_engine() -> PathBuf {
     let name = format!("fake-tts-server{}", std::env::consts::EXE_SUFFIX);
@@ -52,6 +55,7 @@ impl Bench {
             let warm_up = if more.contains("warm_up") { "" } else { "warm_up = false" };
             let (adapter, codec) = match *id {
                 id if id.starts_with("zonos") => ("zonos3", "codec = 'c'"),
+                id if id.starts_with("parakeet-live") => ("parakeet-live", ""),
                 id if id.starts_with("parakeet") => ("parakeet", ""),
                 _ => ("qwentts", "codec = 'c'"),
             };

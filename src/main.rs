@@ -106,6 +106,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
     match cli.command {
         Command::Serve => {
             let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+            // At `trace` it writes down every message of a live session: the sound and the text.
+            let filter = filter.add_directive("tungstenite=off".parse()?);
             let written = tracing_subscriber::fmt::layer()
                 .with_target(false)
                 .with_ansi(std::io::stdout().is_terminal())

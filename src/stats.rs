@@ -129,6 +129,9 @@ pub struct Request {
     /// Counts the requests in the order they ended. 0 for one that hasn't.
     pub number: u64,
     pub kind: Kind,
+    /// Whether it listens while somebody is still speaking.
+    #[serde(default)]
+    pub live: bool,
     pub at: Timestamp,
     /// The name of the API key.
     pub key: String,
@@ -153,8 +156,10 @@ pub struct Request {
     pub sound_seconds: f64,
     /// How long the recording is that it listens to.
     pub heard_seconds: Option<f64>,
-    /// From the start of its turn to the text.
+    /// From the start of its turn to the text. For one that is live, only the time the engine worked on it.
     pub listening_ms: Option<u64>,
+    /// For one that is live, from its first sound to its first text.
+    pub first_text_ms: Option<u64>,
     pub end: Option<End>,
     pub status: Option<u16>,
     pub problem: Option<String>,
@@ -234,6 +239,7 @@ impl Stats {
             id,
             number: 0,
             kind,
+            live: false,
             at: Timestamp::now(),
             key: key.to_owned(),
             voice: None,
@@ -250,6 +256,7 @@ impl Stats {
             sound_seconds: 0.0,
             heard_seconds: None,
             listening_ms: None,
+            first_text_ms: None,
             end: None,
             status: None,
             problem: None,

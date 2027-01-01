@@ -17,7 +17,8 @@ use crate::config::Config;
 use crate::fsutil::{hex, random_hex, write_atomic};
 use crate::server;
 
-const SERVER: [&str; 3] = ["default_engine", "max_text_chars", "max_upload_mb"];
+const SERVER: [&str; 5] =
+    ["default_engine", "max_text_chars", "max_upload_mb", "live_idle_seconds", "live_max_minutes"];
 const ENGINE: [&str; 14] = [
     "device",
     "gpu_device",

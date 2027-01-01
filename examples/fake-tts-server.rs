@@ -1,6 +1,7 @@
 //! Stands in for the engines in the tests: the same flags and answers, no model. It is qwentts.cpp's
 //! tts-server, or ZONOS3-Mini's zonos3-server when the first argument is a file, as that one wants it, or
-//! parakeet.cpp's parakeet-server when it's told a number of threads.
+//! parakeet.cpp's parakeet-server when it's told a number of threads, or parakeet-live when it's told a number
+//! of sessions.
 //!
 //! The "model" is a JSON file that says how to behave; it's read again for every request. What
 //! happens is written to a file next to it, `<model>.log`.
@@ -47,6 +48,9 @@ fn error(status: u16, message: &str) -> Response {
 async fn main() {
     if std::env::args().nth(1).is_some_and(|a| !a.starts_with("--")) {
         return zonos::main().await;
+    }
+    if std::env::args().any(|a| a == "--sessions") {
+        return parakeet_live::main().await;
     }
     if std::env::args().any(|a| a == "--threads") {
         return parakeet::main().await;
@@ -316,5 +320,135 @@ mod parakeet {
         println!("heard: {text}"); // the real one doesn't say this, and it mustn't get into the log
         fake.log("listened");
         Json(json!({"text": if loudest < 50 { String::new() } else { format!(" {text}") }})).into_response()
+    }
+}
+
+mod parakeet_live {
+    use super::*;
+    use axum::body::Bytes;
+    use axum::extract::Query;
+
+    #[derive(Default)]
+    struct Session {
+        bytes: usize,
+        loud: usize,
+        given: usize,
+    }
+
+    struct Live {
+        fake: Fake,
+        instance: String,
+        most: usize,
+        sessions: Mutex<BTreeMap<u64, Session>>,
+        next: Mutex<u64>,
+    }
+
+    pub async fn main() {
+        let mut args = BTreeMap::new();
+        let mut words = std::env::args().skip(1);
+        while let Some(flag) = words.next() {
+            let known = ["--model", "--host", "--port", "--threads", "--sessions", "--instance"];
+            if !known.contains(&flag.as_str()) {
+                eprintln!("unknown arg: {flag}");
+                std::process::exit(2);
+            }
+            args.insert(flag, words.next().unwrap());
+        }
+        let fake = Fake { model: args["--model"].clone(), alias: String::new(), voices: Mutex::default() };
+        let device = std::env::var("PARAKEET_DEVICE").unwrap_or("best".into());
+        fake.log(&format!("start {device} {} {}", args["--threads"], std::process::id()));
+        tokio::time::sleep(Duration::from_millis(fake.control("load_ms").as_u64().unwrap_or(0))).await;
+        let live = Arc::new(Live {
+            fake,
+            instance: args["--instance"].clone(),
+            most: args["--sessions"].parse().unwrap(),
+            sessions: Mutex::default(),
+            next: Mutex::new(1),
+        });
+        let health = |State(live): State<Arc<Live>>| async move { Json(json!({"instance": live.instance})) };
+        let app = Router::new()
+            .route("/health", get(health))
+            .route("/sessions", post(begin))
+            .route("/sessions/{id}", delete(end))
+            .route("/sessions/{id}/sound", post(sound))
+            .route("/sessions/{id}/finish", post(finish))
+            .layer(axum::middleware::from_fn(says_how_long))
+            .with_state(live);
+        let address = format!("{}:{}", args["--host"], args["--port"]);
+        axum::serve(tokio::net::TcpListener::bind(address).await.unwrap(), app).await.unwrap();
+    }
+
+    /// The real one waits for a body unless it's told that there is none.
+    async fn says_how_long(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
+        if request.method() != "GET" && !request.headers().contains_key("content-length") {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+        next.run(request).await
+    }
+
+    async fn begin(State(live): State<Arc<Live>>, Query(query): Query<BTreeMap<String, String>>) -> Response {
+        let language = &query["language"];
+        if language == "xx" {
+            return error(400, "the model doesn't know the language");
+        }
+        let mut sessions = live.sessions.lock().unwrap();
+        if sessions.len() >= live.most {
+            return error(503, "all sessions are in use");
+        }
+        let mut next = live.next.lock().unwrap();
+        let id = *next;
+        *next += 1;
+        sessions.insert(id, Session::default());
+        live.fake.log(&format!("begin {id} {language}"));
+        Json(json!({"id": id.to_string()})).into_response()
+    }
+
+    async fn end(State(live): State<Arc<Live>>, Path(id): Path<u64>) -> Response {
+        live.sessions.lock().unwrap().remove(&id);
+        live.fake.log(&format!("end {id}"));
+        Json(json!({})).into_response()
+    }
+
+    /// Hears a word of "text" from the control file in each 200 ms that isn't silent, and the rest at the end.
+    fn words(live: &Live, id: u64, all: bool) -> Response {
+        let mut sessions = live.sessions.lock().unwrap();
+        let Some(session) = sessions.get_mut(&id) else { return error(404, "there is no such session") };
+        let text = live.fake.control("text").as_str().unwrap_or("Are my servers up?").to_owned();
+        let words: Vec<_> = text.split(' ').collect();
+        let until = if all && session.loud > 0 { words.len() } else { (session.loud / 6400).min(words.len()) };
+        let new: String = words[session.given..until].iter().map(|w| format!(" {w}")).collect();
+        session.given = until;
+        if !new.is_empty() {
+            println!("heard: {new}"); // the real one doesn't say this, and it mustn't get into the log
+        }
+        if all {
+            live.fake.log(&format!("finish {id} {}", session.bytes));
+            *session = Session::default();
+        }
+        // The real one can end with a space too.
+        Json(json!({"text": if all && !new.is_empty() { new + " " } else { new }})).into_response()
+    }
+
+    async fn sound(State(live): State<Arc<Live>>, Path(id): Path<u64>, sound: Bytes) -> Response {
+        let loudest = sound.as_chunks().0.iter().map(|s| i16::from_le_bytes(*s).unsigned_abs()).max().unwrap_or(0);
+        if loudest > 50 {
+            live.fake.log("sound"); // silence is what Syrinx sends first of all
+            match live.fake.control("live").as_str() {
+                Some("break") => return error(500, "out of memory"),
+                Some("die") => std::process::exit(3),
+                Some("hang") => std::future::pending::<()>().await,
+                _ => {}
+            }
+            tokio::time::sleep(Duration::from_millis(live.fake.control("live_ms").as_u64().unwrap_or(0))).await;
+        }
+        if let Some(session) = live.sessions.lock().unwrap().get_mut(&id) {
+            session.bytes += sound.len();
+            session.loud += if loudest > 50 { sound.len() } else { 0 };
+        }
+        words(&live, id, false)
+    }
+
+    async fn finish(State(live): State<Arc<Live>>, Path(id): Path<u64>) -> Response {
+        words(&live, id, true)
     }
 }

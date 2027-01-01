@@ -9,6 +9,7 @@ pub mod editor;
 pub mod engine;
 pub mod fsutil;
 pub mod keys;
+pub mod live;
 pub mod logs;
 mod process;
 pub mod recording;

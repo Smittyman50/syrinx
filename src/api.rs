@@ -22,6 +22,7 @@ use serde_json::{Map, Value, json};
 use tempfile::TempPath;
 use tokio::time::{Instant, timeout};
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 use crate::adapters::{EngineError, Limits, PcmStream, SpeechRequest};
 use crate::audio;
@@ -29,6 +30,7 @@ use crate::config::ServerConfig;
 use crate::dashboard;
 use crate::engine::{Engine, Lease, Unavailable};
 use crate::keys::{Key, KeyStore, Permission};
+use crate::live;
 use crate::recording::{self, Unreadable};
 use crate::server::Host;
 use crate::stats::{self, End, Kind, Sent, Track};
@@ -46,6 +48,9 @@ pub struct App {
     pub config_revision: String,
     /// Ends this run, to begin another with the config file as it is then.
     pub again: CancellationToken,
+    /// Set when this run ends, and the live sessions that then have to end too.
+    pub stopping: CancellationToken,
+    pub live: TaskTracker,
 }
 
 type Shared = State<Arc<App>>;
@@ -61,6 +66,7 @@ pub fn router(app: Arc<App>) -> Router {
             "/v1/audio/transcriptions",
             post(transcriptions).options(preflight).layer(upload).layer(middleware::from_fn(let_obsidian_read)),
         )
+        .route("/v1/realtime", get(live::realtime))
         .route("/v1/audio/voices", get(voices).post(add_voice))
         .route("/v1/audio/voices/{name}", delete(delete_voice))
         .merge(dashboard::routes())
@@ -77,6 +83,10 @@ const OBSIDIAN: [&str; 3] = ["app://obsidian.md", "capacitor://localhost", "http
 
 fn obsidian(headers: &HeaderMap) -> Option<HeaderValue> {
     headers.get(header::ORIGIN).filter(|o| OBSIDIAN.iter().any(|page| *o == page)).cloned()
+}
+
+pub fn is_obsidian(headers: &HeaderMap) -> bool {
+    obsidian(headers).is_some()
 }
 
 /// Every answer needs this, also an error, or a plugin can't tell what went wrong. Who isn't a web page
@@ -130,26 +140,54 @@ impl ApiError {
         ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("{what}; the server's log says why"))
     }
 
-    fn engine(engine: &Engine, e: EngineError) -> ApiError {
+    pub fn engine(engine: &Engine, e: EngineError) -> ApiError {
         let status = match e {
             EngineError::Rejected(_) => StatusCode::BAD_REQUEST,
             EngineError::Failed(_) => StatusCode::BAD_GATEWAY,
         };
         ApiError::new(status, format!("{} couldn't do it: {e}", engine.id))
     }
-}
 
-impl IntoResponse for ApiError {
-    fn into_response(self) -> Response {
-        let kind = match self.status {
+    pub fn unavailable(engine: &Engine, e: &Unavailable) -> ApiError {
+        if let Unavailable::Failed(_) = e {
+            tracing::warn!(engine = engine.id, "refused a request: {e}");
+        }
+        let message = format!("the model {} can't be used now: {e}", engine.id);
+        let busy = matches!(e, Unavailable::Busy | Unavailable::InUse);
+        ApiError { busy, ..ApiError::new(StatusCode::SERVICE_UNAVAILABLE, message) }
+    }
+
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.busy
+    }
+
+    /// 503 is one too many, or a model that isn't there: only the last is a failure of the server.
+    pub fn is_refusal(&self) -> bool {
+        self.status.is_client_error() || self.busy
+    }
+
+    pub fn kind(&self) -> &'static str {
+        match self.status {
             StatusCode::UNAUTHORIZED => "authentication_error",
             StatusCode::FORBIDDEN => "permission_error",
             StatusCode::NOT_FOUND => "not_found_error",
             s if s.is_client_error() => "invalid_request_error",
             _ => "server_error",
-        };
-        let body = json!({"error": {"message": self.message, "type": kind}});
-        let mut response = (self.status, axum::Json(body)).into_response();
+        }
+    }
+
+    pub fn body(&self) -> Value {
+        json!({"error": {"message": self.message, "type": self.kind()}})
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let mut response = (self.status, axum::Json(self.body())).into_response();
         let headers = response.headers_mut();
         if self.status == StatusCode::UNAUTHORIZED {
             headers.insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
@@ -179,9 +217,13 @@ impl App {
                 "this server needs an API key, sent as \"Authorization: Bearer <key>\"",
             ));
         };
+        self.check_key(secret.trim(), wanted)
+    }
+
+    pub fn check_key(&self, secret: &str, wanted: Permission) -> Result<Key, ApiError> {
         let key = self
             .keys
-            .check(secret.trim())
+            .check(secret)
             .map_err(|e| ApiError::internal("the API keys can't be read", &e))?
             .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "this API key isn't valid"))?;
         if !key.may(wanted) {
@@ -258,13 +300,7 @@ pub async fn read_json<T: DeserializeOwned>(body: Body, limit: usize) -> Result<
 }
 
 async fn lease(engine: &Engine) -> Result<Lease, ApiError> {
-    engine.lease().await.map_err(|e| {
-        if let Unavailable::Failed(_) = e {
-            tracing::warn!(engine = engine.id, "refused a request: {e}");
-        }
-        let message = format!("the model {} can't be used now: {e}", engine.id);
-        ApiError { busy: matches!(e, Unavailable::Busy), ..ApiError::new(StatusCode::SERVICE_UNAVAILABLE, message) }
-    })
+    engine.lease().await.map_err(|e| ApiError::unavailable(engine, &e))
 }
 
 // --------------------------------------------------------------------- lists
@@ -301,6 +337,7 @@ async fn models(State(app): Shared, headers: HeaderMap) -> Answer {
                 "loaded": e.is_loaded(),
                 // With `can_clone` off, this is how Agent HQ tells a model that only listens.
                 "can_transcribe": e.adapter.can_transcribe(),
+                "can_transcribe_live": e.adapter.can_transcribe_live(),
             });
             if let (Value::Object(model), Value::Object(more)) = (&mut model, cloning(e.adapter.limits())) {
                 model.extend(more);
@@ -352,8 +389,7 @@ fn note_status(track: &Track, answer: &Answer) {
     let status = answer.as_ref().map_or_else(|e| e.status, Response::status);
     track.note(|r| r.status = Some(status.as_u16()));
     if let Err(e) = answer {
-        // 503 is one too many, or a model that isn't there: only the last is a failure of the server.
-        let end = if e.status.is_client_error() || e.busy { End::Refused } else { End::Failed };
+        let end = if e.is_refusal() { End::Refused } else { End::Failed };
         track.end(end, Some(&e.message));
     }
 }
@@ -644,6 +680,20 @@ impl App {
         let can: Vec<_> = able.map(|e| e.id.as_str()).collect();
         let can = if can.is_empty() { "no model here can".into() } else { format!("use: {}", can.join(", ")) };
         Err(ApiError::bad(format!("{} can't turn speech into text; {can}", engine.id)))
+    }
+
+    /// The model asked for, or else the first that listens live.
+    pub fn live_listener(&self, model: Option<&str>) -> Result<&Arc<Engine>, ApiError> {
+        let able: Vec<_> = self.engines.iter().filter(|e| e.adapter.can_transcribe_live()).collect();
+        let Some(first) = able.first() else {
+            return Err(ApiError::new(StatusCode::NOT_FOUND, "this server has no model that can listen live"));
+        };
+        let Some(model) = model else { return Ok(first) };
+        able.iter().find(|e| e.is_called(model)).copied().ok_or_else(|| {
+            let shown: String = model.chars().take(64).collect();
+            let can: Vec<_> = able.iter().map(|e| e.id.as_str()).collect();
+            ApiError::bad(format!("the model {shown:?} can't listen live; use: {}", can.join(", ")))
+        })
     }
 }
 

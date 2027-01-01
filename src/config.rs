@@ -32,6 +32,12 @@ pub struct ServerConfig {
     pub max_upload_mb: usize,
     #[serde(default = "default_text")]
     pub max_text_chars: usize,
+    /// A live session that sends nothing for this long is closed. Silence is something: it is sound.
+    #[serde(default = "default_live_idle")]
+    pub live_idle_seconds: u64,
+    /// How long one live session can be open.
+    #[serde(default = "default_live_max")]
+    pub live_max_minutes: u64,
 }
 
 /// What every engine has. Whatever else is in its section belongs to its adapter.
@@ -60,7 +66,8 @@ pub struct EngineConfig {
     pub queue_limit: usize,
     #[serde(default = "default_start")]
     pub start_timeout_seconds: u64,
-    /// An engine that makes no sound for this long, or needs longer than this for a recording, is taken to be stuck, and is restarted.
+    /// An engine that makes no sound for this long, or needs longer than this for a recording or a piece of
+    /// live sound, is taken to be stuck, and is restarted.
     #[serde(default = "default_stall")]
     pub stall_timeout_seconds: u64,
     #[serde(flatten)]
@@ -87,6 +94,12 @@ fn default_upload() -> usize {
 }
 fn default_text() -> usize {
     10_000
+}
+fn default_live_idle() -> u64 {
+    60
+}
+fn default_live_max() -> u64 {
+    60
 }
 fn default_queue() -> usize {
     32
@@ -143,6 +156,9 @@ impl Config {
             self.server.default_engine,
             self.server.default_engine
         );
+        let a_day = "which is a day";
+        ensure!((1..=86_400).contains(&self.server.live_idle_seconds), "live_idle_seconds can be 1 to 86400, {a_day}");
+        ensure!((1..=1440).contains(&self.server.live_max_minutes), "live_max_minutes can be 1 to 1440, {a_day}");
         let mut names: BTreeMap<String, &str> = BTreeMap::new();
         for (id, engine) in &self.engines {
             // The id is also a folder name inside each voice.
@@ -207,6 +223,8 @@ mod tests {
             assert_ne!(text, SKETCH);
             Config::parse(&text, Path::new("/")).unwrap_err().to_string()
         };
+        assert!(fails("[server]", "[server]\nlive_idle_seconds = 0").contains("live_idle_seconds"));
+        assert!(fails("[server]", "[server]\nlive_max_minutes = 0").contains("live_max_minutes"));
         assert!(fails("default_engine = \"qwen\"", "default_engine = \"zonos\"").contains("zonos"));
         assert!(fails("voices_dir", "voice_dir").contains("voice_dir"));
         assert!(fails("device = \"cpu\"", "keep_loaded = true\nidle_stop_seconds = 9").contains("leave one out"));

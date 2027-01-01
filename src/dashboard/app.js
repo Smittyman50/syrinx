@@ -499,9 +499,10 @@ const failed = (r) => r.end === 'failed' || r.end === 'refused';
 const latency = (r) => r.first_sound_ms === null ? null : r.first_sound_ms / 1000;
 const open = (r) => { location.hash = `#/requests/${r.id}`; };
 
-// How long someone waited for the text, with the wait for its turn.
-const answered = (r) => r.listening_ms === null ? null : (r.waited_ms + r.listening_ms) / 1000;
-const recorded = (r) => `${r.heard_seconds.toFixed(1)} s recording`;
+// How long someone waited for the text, with the wait for its turn. In a live session, for the first of it.
+const answered = (r) => r.live ? (r.first_text_ms === null ? null : r.first_text_ms / 1000)
+  : r.listening_ms === null ? null : (r.waited_ms + r.listening_ms) / 1000;
+const recorded = (r) => `${r.heard_seconds.toFixed(1)} s ${r.live ? 'live' : 'recording'}`;
 
 // The top of the console: a row for speaking and one for listening, each with what counts for it.
 const SIDES = [
@@ -540,17 +541,17 @@ function hero() {
     $(side.id).classList.toggle('none', !r);
     const rate = r && side.rate(r);
     put('fast-big', r ? rate.toFixed(rate < 10 ? 2 : 1) : none);
-    put('soon-big', r ? side.soon(r).toFixed(2) : none);
+    put('soon-big', (r && side.soon(r))?.toFixed(2) ?? none);
     put('long-big', r ? side.long(r).toFixed(1) : none);
     const busy = active.filter((r) => r.waited_ms !== null).length;
     const waiting = active.length - busy;
     put('doing', [busy ? `${busy} ${side.doing}` : '', waiting ? `${waiting} waiting` : ''].filter(Boolean).join(' · ') || 'idle');
     put('fast-facts', r ? side.names(r) : side.nothing);
-    put('soon-facts', r ? `of which ${seconds(r.waited_ms)} waiting for its turn` : '');
+    put('soon-facts', r?.live ? 'from its first sound to its first text' : r ? `of which ${seconds(r.waited_ms)} waiting for its turn` : '');
     put('long-facts', r ? side.amount(r, latest.requests.totals) : '');
     if (!again) continue;
     line($(`${side.id}-fast-plot`), ended.slice(-60), side.rate, times, side.labels[0], side.mark);
-    line($(`${side.id}-soon-plot`), ended.slice(-60), side.soon, (v) => `${v.toFixed(2)} s`, side.labels[1]);
+    line($(`${side.id}-soon-plot`), ended.filter((r) => side.soon(r) !== null).slice(-60), side.soon, (v) => `${v.toFixed(2)} s`, side.labels[1]);
     side.shape($(`${side.id}-long-plot`), ended.slice(-24));
   }
 }
@@ -673,7 +674,7 @@ function opens(r, ...cells) {
 
 // How long the sound is that it made or heard, and whose voice it is.
 const sound = (r) => listens(r) ? r.heard_seconds : r.sound_seconds;
-const who = (r) => listens(r) ? 'listens' : r.voice ?? none;
+const who = (r) => r.live ? 'listens live' : listens(r) ? 'listens' : r.voice ?? none;
 
 function table() {
   const last = `${done.length ? done[done.length - 1].number : 0} ${done.length} ${rows}`;
@@ -702,7 +703,7 @@ function lists() {
   $('last-spoken').hidden = !speaks;
   $('last-heard').hidden = !hears;
   $('last-listen').replaceChildren(...pairs([
-    ['Speed', times(h ? hearing(h) : null)], ['Time to text', seconds(h && answered(h) * 1000)], ['Wait', seconds(h?.waited_ms)],
+    ['Speed', times(h ? hearing(h) : null)], ['Time to text', seconds(h && answered(h) !== null ? answered(h) * 1000 : null)], ['Wait', seconds(h?.waited_ms)],
     ['Recording', h ? span(h.heard_seconds) : none], ['Model', h?.model ?? none],
   ]));
   $('last').replaceChildren(...pairs([
@@ -713,7 +714,7 @@ function lists() {
   $('best').replaceChildren(...pairs([
     ['Speed', times(fast && speed(fast)), by(fast)], ['First sound', seconds(soon?.first_sound_ms), by(soon)],
     ['Longest sound', long ? span(long.sound_seconds) : none, by(long)],
-    ...h ? [[hearing, 'Listening speed', (r) => times(hearing(r))], [(r) => -answered(r), 'Time to text', (r) => seconds(answered(r) * 1000)],
+    ...h ? [[hearing, 'Listening speed', (r) => times(hearing(r))], [(r) => -(answered(r) ?? Infinity), 'Time to text', (r) => seconds(answered(r) === null ? null : answered(r) * 1000)],
       [(r) => r.heard_seconds, 'Longest recording', (r) => span(r.heard_seconds)]]
       .map(([value, name, write]) => [name, write(best(value)), by(best(value))]) : [],
   ]));
@@ -878,7 +879,7 @@ function found() {
 }
 const took = (r) => r.took_ms ?? now - Date.parse(r.at);
 const nowDoing = (r) => r.end ? ENDS[r.end] : r.first_sound_ms !== null ? ['●', 'good', 'Speaking']
-  : r.waited_ms === null ? ['…', '', 'Waiting'] : listens(r) ? ['●', 'good', 'Listening'] : ['◌', 'busy', 'Starting to speak'];
+  : r.waited_ms === null ? ['…', '', 'Waiting'] : listens(r) ? ['●', 'good', r.live ? 'Listening live' : 'Listening'] : ['◌', 'busy', 'Starting to speak'];
 
 function list() {
   const items = found();
@@ -890,7 +891,7 @@ function list() {
     $('items').dataset.last = signs;
     const focused = $('items').contains(document.activeElement);
     $('items').replaceChildren(...items.map((i) => make('li', {}, make('a', { href: `#/requests/${i.id}`, className: i === r ? 'on' : '' },
-      make('b', {}, listens(i) ? `Listens · ${i.model ?? 'no model'}` : i.voice ? `${i.voice} · ${i.model ?? 'no model'}` : 'no voice'), make('span', {}, seconds(Math.max(0, took(i)))),
+      make('b', {}, listens(i) ? `Listens${i.live ? ' live' : ''} · ${i.model ?? 'no model'}` : i.voice ? `${i.voice} · ${i.model ?? 'no model'}` : 'no voice'), make('span', {}, seconds(Math.max(0, took(i)))),
       make('span', {}, `${clock(Date.parse(i.at), true)}${(speed(i) ?? hearing(i)) === null ? '' : ` · ${times(speed(i) ?? hearing(i))}`}`),
       !i.end || failed(i) || i.end === 'left' ? state(...nowDoing(i)) : make('span', {}, `r_${i.id}`)))));
     if (focused) $('items').querySelector('.on')?.focus();
@@ -903,20 +904,21 @@ function list() {
 
 function detail(r) {
   shown = r;
-  if (admin && !sent.has(r.id)) fetchSent(r);
+  // Of a live session the text is fetched once, when it's all there.
+  if (admin && !sent.has(r.id) && !(r.live && !r.end)) fetchSent(r);
   const s = sent.get(r.id);
   const sign = [r.id, r.end, r.end ? 0 : now, part, admin, Boolean(s), s?.why].join();
   if ($('detail').dataset.last === sign) return;
   $('detail').dataset.last = sign;
-  $('what').replaceChildren(make('b', {}, `POST /v1/audio/${listens(r) ? 'transcriptions' : 'speech'}`), ...[r.model ?? 'no model', clock(Date.parse(r.at), true)].map((t) => make('span', {}, t)), state(...nowDoing(r)));
+  $('what').replaceChildren(make('b', {}, r.live ? 'GET /v1/realtime' : `POST /v1/audio/${listens(r) ? 'transcriptions' : 'speech'}`), ...[r.model ?? 'no model', clock(Date.parse(r.at), true)].map((t) => make('span', {}, t)), state(...nowDoing(r)));
   for (const b of $('detail').querySelectorAll('[role=tab]')) b.setAttribute('aria-selected', String(b.value === part));
   $('copy-sent').hidden = part === 'timing' || (part === 'read' && !s?.text);
   $('copy-sent').textContent = 'Copy';
   const told = r.problem ?? (failed(r) ? 'What went wrong is only kept until Syrinx stops.' : null);
   const problem = told ? make('p', { className: 'notice' }, told) : null;
   const why = !admin ? 'Only an admin key can see the text.'
-    : listens(r) && r.end && r.end !== 'done' ? 'There is no text, because it didn\'t get to the end.' : s ? s.why ?? null
-    : listens(r) && !r.end ? 'The text comes when it has listened.' : 'Fetching the text.';
+    : listens(r) && !r.live && r.end && r.end !== 'done' ? 'There is no text, because it didn\'t get to the end.' : s ? s.why ?? null
+    : listens(r) && !r.end ? r.live ? 'The text comes when the session has ended.' : 'The text comes when it has listened.' : 'Fetching the text.';
   const body = {
     read: () => [make('div', { className: 'message' }, make('h2', {}, listens(r) ? 'What was heard' : 'Text'),
       s?.text ? make('p', { className: 'text' }, s.text) : s?.text === '' ? make('p', { className: 'quiet' }, 'Nobody spoke.') : make('p', { className: 'quiet' }, why))],
@@ -925,10 +927,11 @@ function detail(r) {
   }[part]();
   $('body').replaceChildren(...[problem, ...body].filter(Boolean));
   $('facts').replaceChildren(...pairs(listens(r) ? [
-    ['Recording', r.heard_seconds === null ? none : `${r.heard_seconds.toFixed(1)} s`], ['Listening', seconds(r.listening_ms)],
+    [r.live ? 'Sound' : 'Recording', r.heard_seconds === null ? none : `${r.heard_seconds.toFixed(1)} s`],
+    ...r.live ? [['First text', seconds(r.first_text_ms), 'after the first sound']] : [], [r.live ? 'Engine at work' : 'Listening', seconds(r.listening_ms)],
     ['Speed', times(hearing(r)), hearing(r) === null ? null : 'real time'], ['Wait', seconds(r.waited_ms)],
-    ['Wall clock', seconds(Math.max(0, took(r)))], ['Status', r.status ? String(r.status) : none], ['Format', r.format ?? none],
-    ['Key', r.key], ['Request', `r_${r.id}`],
+    [r.live ? 'Open' : 'Wall clock', seconds(Math.max(0, took(r)))], ['Status', r.status ? String(r.status) : none],
+    ...r.live ? [] : [['Format', r.format ?? none]], ['Key', r.key], ['Request', `r_${r.id}`],
   ] : [
     ['First sound', seconds(r.first_sound_ms)], ['Speed', times(speed(r)), speed(r) === null ? null : 'real time'], ['Wait', seconds(r.waited_ms)],
     ['Sound', r.sound_seconds ? `${r.sound_seconds.toFixed(1)} s` : none], ['Characters', r.chars.toLocaleString()],
@@ -941,6 +944,7 @@ function detail(r) {
 function asked(r) {
   const s = sent.get(r.id);
   if (listens(r)) {
+    if (r.live) return JSON.stringify({ sound: `${(r.heard_seconds ?? 0).toFixed(1)} s, not kept`, model: r.asked_for ?? undefined }, null, 2);
     const file = r.heard_seconds === null ? 'a recording, not kept' : `a recording of ${r.heard_seconds.toFixed(1)} s, not kept`;
     return JSON.stringify({ file, model: r.asked_for ?? undefined, response_format: r.format ?? undefined, ...(s?.settings ?? r.settings) }, null, 2);
   }
@@ -963,8 +967,10 @@ async function fetchSent(r) {
 function timing(r) {
   const all = Math.max(1, took(r));
   const wait = r.waited_ms ?? all;
-  const parts = [['Waiting for its turn', 0, wait]];
-  if (listens(r)) {
+  const parts = r.live ? [['Session open', 0, all], ['Engine at work', 0, r.listening_ms ?? 0]] : [['Waiting for its turn', 0, wait]];
+  if (r.live) {
+    if (r.first_text_ms !== null) parts.push(['First sound to first text', 0, r.first_text_ms]);
+  } else if (listens(r)) {
     if (r.waited_ms !== null) parts.push(['Listening', wait, r.listening_ms === null ? all : wait + r.listening_ms]);
   } else if (r.waited_ms !== null) parts.push(['Until the first sound', wait, r.first_sound_ms ?? all]);
   if (r.first_sound_ms !== null) parts.push(['Speaking', r.first_sound_ms, Math.max(r.first_sound_ms, wait + (r.speaking_ms ?? 0))]);
@@ -1196,7 +1202,7 @@ function history(always) {
     ['Median time to first sound', seconds(median(list.map((r) => r.first_sound_ms).filter((v) => v !== null)))],
     ['Median speed', times(median(list.map(speed).filter((v) => v !== null)))],
     ['Sound made', span(list.reduce((a, r) => a + r.sound_seconds, 0))],
-    ...heard.length ? [['Median time to listen', seconds(median(heard.map((r) => r.listening_ms)))], ['Listened to', span(heard.reduce((a, r) => a + r.heard_seconds, 0))]] : [],
+    ...heard.length ? [['Median time to text', seconds(median(heard.map(answered).filter((v) => v !== null).map((v) => v * 1000)))], ['Listened to', span(heard.reduce((a, r) => a + r.heard_seconds, 0))]] : [],
     ['Failed', count('failed').toLocaleString()],
     ['Refused', count('refused').toLocaleString()],
   ];

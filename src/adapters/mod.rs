@@ -2,6 +2,7 @@
 //! implements [`Adapter`], and a line in [`build`].
 
 mod parakeet;
+mod parakeet_live;
 mod qwentts;
 mod zonos3;
 
@@ -24,9 +25,10 @@ use crate::voices::{Prepared, Recording};
 pub fn build(config: &EngineConfig, base: &Path) -> Result<Box<dyn Adapter>> {
     match config.adapter.as_str() {
         "parakeet" => Ok(Box::new(parakeet::Parakeet::new(config, base)?)),
+        "parakeet-live" => Ok(Box::new(parakeet_live::ParakeetLive::new(config, base)?)),
         "qwentts" => Ok(Box::new(qwentts::QwenTts::new(config, base)?)),
         "zonos3" => Ok(Box::new(zonos3::Zonos3::new(config, base)?)),
-        other => bail!("there is no adapter called {other:?}; there are: parakeet, qwentts, zonos3"),
+        other => bail!("there is no adapter called {other:?}; there are: parakeet, parakeet-live, qwentts, zonos3"),
     }
 }
 
@@ -107,6 +109,11 @@ pub trait Adapter: Send + Sync {
         false
     }
 
+    /// Whether it turns speech into text while it is still being spoken. Then it has the four `_live` calls.
+    fn can_transcribe_live(&self) -> bool {
+        false
+    }
+
     fn limits(&self) -> Limits {
         Limits { can_clone: false, needs_transcript: false, max_reference_seconds: 0.0 }
     }
@@ -164,6 +171,33 @@ pub trait Adapter: Send + Sync {
         _options: &Map<String, Value>,
     ) -> Result<String, EngineError> {
         Err(EngineError::Rejected("it doesn't turn speech into text".into()))
+    }
+
+    /// What it listens for when a live session names no language.
+    fn live_language(&self) -> &str {
+        ""
+    }
+
+    /// Begin to listen live, and return the engine's name for that. It is only
+    /// [`Rejected`](EngineError::Rejected) if the language is wrong.
+    async fn begin_live(&self, _: &Endpoint, _language: Option<&str>) -> Result<String, EngineError> {
+        Err(EngineError::Rejected("it doesn't listen live".into()))
+    }
+
+    /// Listen to the next piece: 16 kHz, 16-bit, mono, little-endian. Returns the text that is new and won't
+    /// change any more, often none, once it has dealt with the piece.
+    async fn hear_live(&self, _: &Endpoint, _session: &str, _sound: Bytes) -> Result<String, EngineError> {
+        Err(EngineError::Rejected("it doesn't listen live".into()))
+    }
+
+    /// The speaker stopped. Returns the rest of the text. What comes next begins afresh.
+    async fn finish_live(&self, _: &Endpoint, _session: &str) -> Result<String, EngineError> {
+        Err(EngineError::Rejected("it doesn't listen live".into()))
+    }
+
+    /// Have the engine forget it. After this it's free for the next.
+    async fn end_live(&self, _: &Endpoint, _session: &str) -> Result<(), EngineError> {
+        Err(EngineError::Rejected("it doesn't listen live".into()))
     }
 
     /// Tells which lines the engine prints may be logged: not those that could quote what is said.

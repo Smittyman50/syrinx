@@ -13,11 +13,12 @@ It works with two engines that speak:
 | `qwentts` | [qwentts.cpp](https://github.com/ServeurpersoCom/qwentts.cpp)'s `tts-server` with a Qwen3-TTS Base model | up to 30 seconds and what is said in it |
 | `zonos3` | [ZONOS3-Mini](https://github.com/Zyphra/ZONOS3-Mini/tree/main/servers/ggml)'s `zonos3-server`, and ffmpeg | up to 60 seconds |
 
-and one that listens:
+and two that listen:
 
 | Adapter | Engine | Needs |
 |---|---|---|
 | `parakeet` | [parakeet.cpp](https://github.com/mudler/parakeet.cpp)'s `parakeet-server` with NVIDIA's [Parakeet TDT 0.6B v2](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v2), which knows English only | ffmpeg |
+| `parakeet-live` | `parakeet-live`, a small program [in this repository](engines/parakeet-live) around parakeet.cpp, with NVIDIA's [Nemotron 3.5 ASR Streaming 0.6B](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b): text while somebody is still speaking | to be [built](#build-parakeet-live) |
 
 A model is either kept loaded or loaded on demand. One that is kept loaded says a word in each voice when it starts, so that the first reply isn't slow. One that is loaded on demand is started by the first request, stops after ten minutes without one, and makes room when another needs its memory.
 
@@ -31,11 +32,13 @@ A model is either kept loaded or loaded on demand. One that is kept loaded says 
 
 ![The client sends a recording and its key. Syrinx saves the recording in a temporary file, has ffmpeg convert it, deletes the file, sends the sound to parakeet-server in pieces, and answers with the whole text.](docs/diagrams/listening.svg)
 
+**Listening live.** The sound comes in over a WebSocket while it's being recorded, and goes to the engine a piece at a time. The engine sends back words as soon as it's sure of them, and Syrinx passes them on at once. A session keeps its turn while it's open.
+
 A request that can't be done ends at a red arrow. [API](#api) has all the statuses.
 
 ## Set it up
 
-You need the `syrinx` program and at least one engine with its models. For `tts-server` those are a **base** talker and the tokenizer; for `zonos3-server`, `backbone-ptq.gguf`, `zac-keep2.gguf` and `spk-encoder.gguf`; for `parakeet-server`, `tdt-0.6b-v2-q8_0.gguf`. `default_engine` has to be one that speaks. Syrinx doesn't download engines or models.
+You need the `syrinx` program and at least one engine with its models. For `tts-server` those are a **base** talker and the tokenizer; for `zonos3-server`, `backbone-ptq.gguf`, `zac-keep2.gguf` and `spk-encoder.gguf`; for `parakeet-server`, `tdt-0.6b-v2-q8_0.gguf`; for `parakeet-live`, `nemotron-3.5-asr-streaming-0.6b-q8_0.gguf`. Both of those are in [mudler/parakeet-cpp-gguf](https://huggingface.co/mudler/parakeet-cpp-gguf). `default_engine` has to be one that speaks. Syrinx doesn't download engines or models.
 
 1. Copy [syrinx.example.toml](syrinx.example.toml) to `syrinx.toml` and put your paths in it. `syrinx check` says whether it's right.
 2. Make a key. It's shown only this once.
@@ -51,7 +54,19 @@ Every command takes `--config <file>`, or reads it from `SYRINX_CONFIG`; without
 sudo -u syrinx syrinx --config /etc/syrinx/syrinx.toml key list
 ```
 
-Syrinx speaks plain HTTP. For HTTPS, put a proxy such as Caddy or nginx in front of it, with response buffering off.
+Syrinx speaks plain HTTP. For HTTPS, put a proxy such as Caddy or nginx in front of it, with response buffering off. It has to let WebSockets through for listening live.
+
+### Build parakeet-live
+
+It needs Git, CMake and a C++ compiler, and parakeet.cpp at the version it was written for:
+
+```
+git clone https://github.com/mudler/parakeet.cpp && cd parakeet.cpp
+git checkout 01abde8 && git submodule update --init --recursive
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
+  -DCMAKE_PROJECT_parakeet_cpp_INCLUDE=/path/to/syrinx/engines/parakeet-live/build.cmake
+cmake --build build --target parakeet-live -j
+```
 
 ### From tts-server's own voices folder
 
@@ -67,6 +82,7 @@ This copies each `<name>.wav` with its text in `<name>.txt`, and leaves the fold
 |---|---|
 | `POST /v1/audio/speech` | `speak` |
 | `POST /v1/audio/transcriptions` | `speak` |
+| `GET /v1/realtime?intent=transcription`, a WebSocket | `speak` |
 | `GET /v1/models` | `speak` |
 | `GET /v1/audio/voices` | `speak` |
 | `POST /v1/audio/voices` | `manage-voices` |
@@ -94,7 +110,7 @@ What goes wrong before the first sound is an error status. What goes wrong later
 - `model`: without it, the first model that listens
 - `response_format`: `json` (`{"text": "..."}`; the default) or `text`
 
-Other fields, such as `prompt` and `language`, are accepted and ignored. The recording can be WAV, WebM, Ogg, MP4, MP3, FLAC or something like it, up to `max_upload_mb` and 10 minutes. If nobody speaks in it, the text is empty. In the list of models, `can_transcribe` says which ones listen. They have no voices and can't speak.
+Other fields, such as `prompt` and `language`, are accepted and ignored. The recording can be WAV, WebM, Ogg, MP4, MP3, FLAC or something like it, up to `max_upload_mb` and 10 minutes. If nobody speaks in it, the text is empty. In the list of models, `can_transcribe` says which ones listen, and `can_transcribe_live` which ones [listen live](#listening-live). They have no voices and can't speak.
 
 | Status | |
 |---|---|
@@ -117,7 +133,57 @@ curl http://localhost:8880/v1/audio/transcriptions -H "Authorization: Bearer $KE
 
 Only Obsidian may do this from a web page, and only listen. Another page can't read the answers.
 
-**Adding a voice** takes `name`, `wav_b64` (a WAV file) and `ref_text` (what is said in the recording). Without `ref_text`, or with a recording longer than 30 seconds, only ZONOS can use the voice. `models` in the list of voices says which can. Optional are `default_model`, `person` (whose voice it is) and `agreed_on` (a date). A `default_model` that can't use the recording is refused, and nothing is saved. Names are kept in lowercase. A name that exists is replaced.
+### Listening live
+
+`GET /v1/realtime?intent=transcription` is a WebSocket that takes sound from a microphone and sends text back while somebody is still speaking. The events are JSON, with the names of OpenAI's realtime transcription. You send:
+
+| | |
+|---|---|
+| `session.update` | the settings, if you want others. Only before the first sound |
+| `input_audio_buffer.append` | `audio`: the next piece of sound, in base64. Any size up to 4 MiB; 100 to 200 ms is good |
+| `input_audio_buffer.commit` | the speaker stopped: finish the text |
+
+```json
+{"type": "session.update", "session": {"type": "transcription", "audio": {"input": {
+  "format": {"type": "audio/pcm", "rate": 24000},
+  "transcription": {"model": "parakeet-live", "language": "en"},
+  "turn_detection": null}}}}
+```
+
+The sound is 16-bit, mono, little-endian, at 24000 Hz or 16000 Hz. Each setting can be left out; these are the defaults, and without a `model` the first that listens live does it. `turn_detection` can only be `null`: you say when the speaker stopped. You get:
+
+| | |
+|---|---|
+| `session.created` | at once, with the settings |
+| `session.updated` | the answer to an update, with the settings in use, once the model is ready for you |
+| `conversation.item.input_audio_transcription.delta` | `delta`: new text, which is never taken back |
+| `input_audio_buffer.committed` | the answer to a commit |
+| `conversation.item.input_audio_transcription.completed` | `transcript`: the whole text, which is exactly the deltas one after the other |
+| `error` | `error`: what went wrong, as `message` and `type` |
+
+After a commit the session stays open, and the next sound begins a new item; `item_id` says which one an event is about. An item's text neither begins nor ends with a space, so put one between two items. If nobody spoke, the `transcript` is empty.
+
+**A session takes the model's turn** from its first event until it closes, and not while it is only connected. Sound sent while the model still loads isn't lost. When the model is busy with somebody else, you get an `error` after 3 seconds. Hanging up makes room at once.
+
+**An `error` always ends the session.** The code it is closed with says whose fault it was: 1008 yours, 1011 the server's, 1013 the model is busy, 1001 Syrinx is stopping, and 1000 when it was open for `live_max_minutes` or nothing was sent for `live_idle_seconds`. In the cases of 1001 and 1000 it finishes the text of what it heard first. More than a minute of sound that the model hasn't got to is an error too.
+
+**The key** goes in `Authorization: Bearer`. A web page can't send that with a WebSocket, so it may offer the key as a subprotocol, and is answered with `realtime` alone:
+
+```js
+new WebSocket(address, ['realtime', `openai-insecure-api-key.${key}`])
+```
+
+A wrong key is a 401 and a web page other than Obsidian a 403, both before the WebSocket opens. Later problems are an `error`.
+
+[examples/listen-live.rs](examples/listen-live.rs) sends a WAV file as fast as it would be spoken, and prints the text with the time it came:
+
+```
+SYRINX_KEY=$KEY cargo run --example listen-live -- ws://localhost:8880 question.wav
+```
+
+### Adding a voice
+
+`POST /v1/audio/voices` takes `name`, `wav_b64` (a WAV file) and `ref_text` (what is said in the recording). Without `ref_text`, or with a recording longer than 30 seconds, only ZONOS can use the voice. `models` in the list of voices says which can. Optional are `default_model`, `person` (whose voice it is) and `agreed_on` (a date). A `default_model` that can't use the recording is refused, and nothing is saved. Names are kept in lowercase. A name that exists is replaced.
 
 ```
 curl -N http://localhost:8880/v1/audio/speech -H "Authorization: Bearer $KEY" \
@@ -167,7 +233,7 @@ The key stays in the browser tab until that is closed. It crosses the network wi
 
 ### Changing the config file there
 
-The editor checks the text while you type, as a start would. Saving keeps the file from before as `syrinx.prev.toml`, and is refused if somebody else changed the file in the meantime. Changes count after a restart, for which there is a button: speech in progress gets 10 seconds to finish, and models load again. If Syrinx can't work with the new file, it goes on with the settings from before, and the log says why. The gear has a mark while the file differs from what runs.
+The editor checks the text while you type, as a start would. Saving keeps the file from before as `syrinx.prev.toml`, and is refused if somebody else changed the file in the meantime. Changes count after a restart, for which there is a button: speech in progress and live sessions get 10 seconds to finish, and models load again. If Syrinx can't work with the new file, it goes on with the settings from before, and the log says why. The gear has a mark while the file differs from what runs.
 
 So that a stolen `admin` key can't run other programs on the machine or open the server to everyone, these can only be changed in the file itself: `adapter`, `program`, `extra_args`, `ffmpeg`, `voices_dir`, `keys_file`, `require_keys`, and the address in `listen`. The port can be changed; clients then need the new one. A new model can be added if it uses the adapter and program of one that is there. Model files have to come from the folders, or folders in them, that models in the file come from already.
 
@@ -185,7 +251,7 @@ Versions before the dashboard can't read a key file with `view-dashboard` or `ad
 
 Only hashes of the keys are kept, in `keys.json` next to the voices folder. A key may only `speak`, which includes listening, unless you allow `manage-voices`, `view-dashboard` or `admin`, which is everything. Whoever has an `admin` key can make more keys, so give it to nobody else.
 
-Each voice is a folder with the original recording, its text, and the files prepared for each engine. To back up every voice, back up `voices_dir`. The API never gives out a recording, and neither recordings nor spoken text are logged. A recording to listen to is kept in the folder for temporary files until it has been read, and what was heard only in memory.
+Each voice is a folder with the original recording, its text, and the files prepared for each engine. To back up every voice, back up `voices_dir`. The API never gives out a recording, and neither recordings nor spoken text are logged. A recording to listen to is kept in the folder for temporary files until it has been read, and what was heard only in memory. The sound of a live session is never in a file.
 
 ## Working on it
 
@@ -216,8 +282,10 @@ Only a build of exactly the tagged commit calls itself `0.2.0`, on the dashboard
 | | |
 |---|---|
 | `src/api.rs` | the HTTP API, and which model speaks |
+| `src/live.rs` | listening live: the WebSocket, and what a session goes through |
 | `src/engine.rs` | starts, watches and restarts an engine; its queue |
 | `src/adapters/` | what is particular to each engine |
+| `engines/parakeet-live/` | the engine that listens live, in C++ |
 | `src/recording.rs` | turns a recording to listen to into what the engines take |
 | `src/voices.rs` | the voice library and the import |
 | `src/keys.rs` | API keys |
@@ -230,4 +298,4 @@ Only a build of exactly the tagged commit calls itself `0.2.0`, on the dashboard
 
 [MIT](LICENSE)
 
-Engines and models have their own. Parakeet TDT 0.6B v2 is by NVIDIA, under [CC-BY-4.0](https://creativecommons.org/licenses/by/4.0/), which asks you to name them where you use it.
+Engines and models have their own. Parakeet TDT 0.6B v2 is by NVIDIA, under [CC-BY-4.0](https://creativecommons.org/licenses/by/4.0/), which asks you to name them where you use it. Nemotron 3.5 ASR Streaming 0.6B is by NVIDIA too, under [OpenMDW 1.1](https://openmdw.ai/license/1-1/).
